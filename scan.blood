@@ -225,7 +225,7 @@ priv fn subvolume_at(path: str) -> Subvolume needs { std.os.Libc, Folder } {
     } catch { std.os.Errno { .. } => none }
 }
 
-priv fn canonical_linux_path(path: str, follow_final: bool) -> Option<str> needs { std.os.Libc } {
+fn canonical_linux_path(path: str, follow_final: bool) -> Option<str> needs { std.os.Libc } {
     try {
         let dir = std.os.DirFd.open_path_bytes(path, follow_final)?
         defer std.os.DirFd.close_quiet(move dir)

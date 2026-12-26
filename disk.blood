@@ -44,6 +44,15 @@ priv const MANAGED_DATA: u8 = 5
     inspect_only: bool = false
 }
 
+/// A candidate dropped during `Disk.finish()` so headless CLI scans can explain why.
+pub struct RefusedItem {
+    node: u32
+    kind: Kind
+    touched: u32 = 0
+    reason: str
+    detail: str
+}
+
 @derive(Copy) pub struct Sum { bytes: u64 = 0, count: u64 = 0 }
 
 pub struct Disk {
@@ -70,6 +79,9 @@ pub struct Disk {
     sums: [Sum; 15] = [Sum {}; 15]
     files: u64 = 0
     denied: u64 = 0
+    skipped: u64 = 0
+    record_refused: bool = false
+    refused: Vec<RefusedItem> = []
     now: u32
 }
 
@@ -120,6 +132,7 @@ priv fn Disk.add_folder(mut d: Disk, b: Batch, l: Listed) -> bool {
         }
     }
     if l.denied { d.denied += 1 }
+    if l.skipped { d.skipped += 1 }
     // An opaque child makes its ancestors incomplete, not its fully scanned siblings.
     if i == 0 && std.os.target_os() == 2 && (l.denied || (l.marks & BARE) == BARE) {
         d.nodes[0].role = SYSTEM
@@ -235,10 +248,20 @@ pub fn Disk.finish(mut d: Disk) {
     }
     // Protect ordinary checkouts, worktrees and managed installs inside generic caches.
     // Leech never moves the Trash itself, so its contents must not hide its size.
+    d.refused = []
     let candidates = std.mem.replace(mut d.items, [])
     for item in candidates {
         let node = d.nodes[item.node.to_u64()]
-        if item.inspect_only || !item.kind.drains() || ((node.marks & GIT) == 0 && !node.contains_managed) { d.items.push(item) }
+        if item.inspect_only || !item.kind.drains() || ((node.marks & GIT) == 0 && !node.contains_managed) {
+            d.items.push(item)
+        } else if d.record_refused {
+            let (reason, detail) = if (node.marks & GIT) != 0 {
+                ("contains_git_checkout", "Contains a Git checkout")
+            } else {
+                ("contains_managed_data", "Contains a package manager or protected folder")
+            }
+            d.refused.push(RefusedItem { node: item.node, kind: item.kind, reason, detail })
+        }
     }
     for node in d.trees { d.items.push(Item { node, kind: .Tree }) }
     for it in mut d.items {
@@ -248,7 +271,22 @@ pub fn Disk.finish(mut d: Disk) {
     if d.nodes[0].incomplete {
         let scanned = std.mem.replace(mut d.items, [])
         for item in scanned {
-            if item.inspect_only || !item.kind.drains() || !d.nodes[item.node.to_u64()].incomplete { d.items.push(item) }
+            if item.inspect_only || !item.kind.drains() || !d.nodes[item.node.to_u64()].incomplete {
+                d.items.push(item)
+            } else if d.record_refused {
+                d.refused.push(RefusedItem {
+                    node: item.node, kind: item.kind, touched: item.touched
+                    reason: "incomplete", detail: "Folder contains an unreadable child, mount, or snapshot"
+                })
+            }
+        }
+    }
+    if d.record_refused {
+        for r in mut d.refused {
+            if r.touched == 0 {
+                let own = d.nodes[r.node.to_u64()]
+                r.touched = if r.kind.in_project() { std.num.max(own.newest, d.nodes[own.parent.to_u64()].newest) } else { own.newest }
+            }
         }
     }
     // A config may arrive after its target or come from a different project. Only
@@ -396,6 +434,37 @@ pub fn Disk.name(d: Disk, node: u32) -> str {
     if node == 0 { return if d.root.ends_with("/") { d.root.clone() } else { last_part(d.root) } }
     let n = d.nodes[node.to_u64()]
     std.text.from_utf8_lossy(d.names.view_range(n.name_at.to_u64(), n.name_at.to_u64() + n.name_len.to_u64()))
+}
+
+/// True when the root and every raw path component of `node` are valid UTF-8.
+pub fn Disk.path_utf8_valid(d: Disk, node: u32) -> bool {
+    if d.root.contains("�") { return false }
+    let at = node
+    while at != 0 {
+        let n = d.nodes[at.to_u64()]
+        let raw = d.names.view_range(n.name_at.to_u64(), n.name_at.to_u64() + n.name_len.to_u64())
+        let ok = try { std.bytes.validate_utf8(raw)?; true } catch { std.Malformed { .. } => false }
+        if !ok { return false }
+        at = n.parent
+    }
+    true
+}
+
+/// Exact OS path bytes of `node`, without lossy UTF-8 replacement.
+pub fn Disk.path_raw_bytes(d: Disk, node: u32) -> std.bytes.Bytes {
+    let parts: Vec<u32> = []
+    let at = node
+    while at != 0 { parts.push(at); at = d.nodes[at.to_u64()].parent }
+    let out = std.bytes.Bytes.with_capacity(d.root.len() + parts.len() * 16)
+    out.push_str(d.root)
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let n = d.nodes[parts[i].to_u64()]
+        if out.len() == 0 || out.byte(out.len() - 1) != '/' { out.push_byte('/') }
+        out.push_bytes(d.names.view_range(n.name_at.to_u64(), n.name_at.to_u64() + n.name_len.to_u64()))
+    }
+    out
 }
 
 priv fn last_part(path: str) -> str {

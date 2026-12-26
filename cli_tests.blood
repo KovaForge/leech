@@ -1,0 +1,278 @@
+namespace leech
+
+priv fn raw_arg(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+test "CLI kind ids round-trip cleanly and reject unknown ids" {
+    for k in KINDS {
+        assert kind_from_id(k.id()) == Option.Some(k)
+    }
+    assert kind_from_id("bogus").is_none()
+    assert kind_from_id("NODE").is_none()
+}
+
+test "CLI size and age parsers handle units and reject malformed values" {
+    assert parse_size("0") == Option.Some(0u64)
+    assert parse_size("512") == Option.Some(512u64)
+    assert parse_size("10KB") == Option.Some(10_000u64)
+    assert parse_size("10KiB") == Option.Some(10_240u64)
+    assert parse_size("2MB") == Option.Some(2_000_000u64)
+    assert parse_size("2MiB") == Option.Some(2_097_152u64)
+    assert parse_size("1.5GB") == Option.Some(1_500_000_000u64)
+    assert parse_size("1GiB") == Option.Some(1_073_741_824u64)
+    assert parse_size("").is_none()
+    assert parse_size("-5").is_none()
+    assert parse_size("10XB").is_none()
+
+    assert parse_age_secs("30") == Option.Some(30u64 * 86_400)
+    assert parse_age_secs("7d") == Option.Some(7u64 * 86_400)
+    assert parse_age_secs("2w") == Option.Some(14u64 * 86_400)
+    assert parse_age_secs("12h") == Option.Some(12u64 * 3_600)
+    assert parse_age_secs("45s") == Option.Some(45u64)
+    assert parse_age_secs("3m").is_none()
+    assert parse_age_secs("abc").is_none()
+}
+
+test "CLI arg parser supports repeatable kinds, clean targets, and rejects bad flags" {
+    let args: Vec<std.bytes.Bytes> = [raw_arg("list"), raw_arg("./sub"), raw_arg("--json"), raw_arg("--kind"), raw_arg("node"), raw_arg("--kind=rust"), raw_arg("--min-size"), raw_arg("1MB"), raw_arg("--older-than=14d")]
+    match parse_cli_args(args.view_of(), "/def", "/work") {
+        .Ok(.List { root, json, filters }) => {
+            assert root == "/work/sub"
+            assert json
+            assert filters.kinds.len() == 2 && filters.kinds[0] == .Node && filters.kinds[1] == .Rust
+            assert filters.min_size == 1_000_000
+            assert filters.older_than_secs == 14 * 86_400
+        }
+        _ => assert false
+    }
+
+    let clean_args: Vec<std.bytes.Bytes> = [raw_arg("clean"), raw_arg("/work"), raw_arg("--apply"), raw_arg("--json"), raw_arg("--"), raw_arg("/work/a/node_modules")]
+    match parse_cli_args(clean_args.view_of(), "/def", "/work") {
+        .Ok(.Clean { root, json, apply, target_mode, targets, bad_targets, .. }) => {
+            assert root == "/work" && json && apply && target_mode
+            assert targets.len() == 1 && targets[0] == "/work/a/node_modules"
+            assert bad_targets.is_empty()
+        }
+        _ => assert false
+    }
+
+    let bad1: Vec<std.bytes.Bytes> = [raw_arg("list"), raw_arg("--apply")]
+    let bad2: Vec<std.bytes.Bytes> = [raw_arg("list"), raw_arg("--kind"), raw_arg("nope")]
+    let bad3: Vec<std.bytes.Bytes> = [raw_arg("list"), raw_arg("--min-size"), raw_arg("oops")]
+    let bad4: Vec<std.bytes.Bytes> = [raw_arg("list"), raw_arg("--older-than"), raw_arg("5x")]
+    let bad5: Vec<std.bytes.Bytes> = [raw_arg("clean"), raw_arg("/work"), raw_arg("--")]
+    let bad6: Vec<std.bytes.Bytes> = [raw_arg("clean"), raw_arg("")]
+    let bad7: Vec<std.bytes.Bytes> = [raw_arg("list"), raw_arg("")]
+    let bad8: Vec<std.bytes.Bytes> = [raw_arg("clean"), raw_arg("/work"), raw_arg("--path"), raw_arg("")]
+    let bad9: Vec<std.bytes.Bytes> = [raw_arg("clean"), raw_arg("/work"), raw_arg("--"), raw_arg("")]
+    let bad10: Vec<std.bytes.Bytes> = [raw_arg("clean"), raw_arg("./sub")]
+    assert parse_cli_args(bad1.view_of(), "/def", "/work").is_err()
+    assert parse_cli_args(bad2.view_of(), "/def", "/work").is_err()
+    assert parse_cli_args(bad3.view_of(), "/def", "/work").is_err()
+    assert parse_cli_args(bad4.view_of(), "/def", "/work").is_err()
+    assert parse_cli_args(bad5.view_of(), "/def", "/work").is_err()
+    assert parse_cli_args(bad6.view_of(), "/def", "/work").is_err()
+    assert parse_cli_args(bad7.view_of(), "/def", "/work").is_err()
+    assert parse_cli_args(bad8.view_of(), "/def", "/work").is_err()
+    assert parse_cli_args(bad9.view_of(), "/def", "/work").is_err()
+    assert parse_cli_args(bad10.view_of(), "/def", "").is_err()
+
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_str("/work/")
+    bad_utf8.push_byte(0xFF)
+    let with_bad: Vec<std.bytes.Bytes> = [raw_arg("clean"), raw_arg("/work"), raw_arg("--"), move bad_utf8]
+    match parse_cli_args(with_bad.view_of(), "/def", "/work") {
+        .Ok(.Clean { target_mode, targets, bad_targets, .. }) => assert target_mode && targets.is_empty() && bad_targets.len() == 1 && bad_targets[0] == "2f776f726b2fff"
+        _ => assert false
+    }
+}
+
+priv fn cli_scan_project(root: str, home: str) -> Disk needs { std.sys.Env, std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock } {
+    let d = Disk.new(root, seconds_now())
+    d.home = home.clone()
+    d.record_refused = true
+    d.nodes[0].role = PROJECT // TempDir may live inside a hidden folder.
+    let scan = Scan.new()
+    defer (move scan).close()
+    let scan_root = root.clone()
+    scope {
+        let reader = fork { scan.run(scan_root) }
+        while scan.merge_into(mut d, 1_000_000_000) {
+            let _ = try { std.tasks.sleep(std.time.millis(2))? } catch { std.tasks.Cancelled { .. } => break }
+        }
+        reader.join_ok()
+    }
+    d.finish()
+    d
+}
+
+test "CLI classifies movable, managed, incomplete, and git checkout folders accurately" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        // Movable node_modules
+        put("$root/app/node_modules/pkg/data")?
+        std.sys.Fs.write("$root/app/package.json", [123, 125])?
+        // Managed package root
+        put("$root/.cargo/registry/src/pkg/GPUCache/data")?
+        // Real git checkout named target beside Cargo.toml
+        std.sys.Fs.write("$root/Cargo.toml", [91, 93])?
+        put("$root/target/.git/config")?
+        put("$root/target/file")?
+        // Cache containing a nested git checkout
+        put("$root/.cache/mixed/repo/.git/config")?
+        put("$root/.cache/mixed/data")?
+        // Standard protected folder in a mock home
+        put("$root/Downloads/CMakeCache.txt")?
+        put("$root/Downloads/out")?
+
+        let d = cli_scan_project(root, root)
+        let rows = collect_candidates(mut d, CliFilters {})
+
+        let saw_node = false
+        let saw_managed = false
+        let saw_mixed = false
+        for r in rows {
+            if r.path == "$root/app/node_modules" {
+                saw_node = true
+                assert r.can_move && r.kind == .Node && r.reason == ""
+            } else if r.path == "$root/.cargo/registry" {
+                saw_managed = true
+                assert !r.can_move && r.reason == "managed_by_package_tool"
+            } else if r.path == "$root/.cache/mixed" {
+                saw_mixed = true
+                assert !r.can_move && r.reason == "contains_git_checkout"
+            }
+            assert r.path != "$root/target"
+            assert r.path != "$root/Downloads"
+        }
+        assert saw_node && saw_managed && saw_mixed
+
+        // Exact path diagnostics for non-candidates
+        let t_node = d.find_node_by_path("$root/target") ?? NONE
+        assert t_node != NONE
+        let (_, t_reason, _) = diagnose_non_candidate(d, t_node, "$root/target")
+        assert t_reason == "git_checkout"
+
+        let dl_node = d.find_node_by_path("$root/Downloads") ?? NONE
+        assert dl_node != NONE
+        let (_, dl_reason, _) = diagnose_non_candidate(d, dl_node, "$root/Downloads")
+        assert dl_reason == "home_or_standard_folder"
+
+        // JSON encodes valid UTF-8 and escapes cleanly
+        let json = format_list_json(d, 1, false, rows.view_of())
+        let _ = std.json.decode<std.json.Value>(json)?
+        assert json.contains("\"schema_version\":1")
+        assert json.contains("\"can_move\":true")
+        assert json.contains("\"reason\":\"managed_by_package_tool\"")
+    }
+}
+
+test "CLI refuses items changed or replaced by a symlink after the scan" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-cli-recheck")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let nm = "$root/app/node_modules"
+        let decoy = "$root/decoy"
+        put("$nm/data")?
+        put("$decoy/data")?
+        std.sys.Fs.write("$root/app/package.json", [123, 125])?
+        let d = cli_scan_project(root, root)
+        let rows = collect_candidates(mut d, CliFilters {})
+        assert rows.len() == 1 && rows[0].can_move
+        let job = d.trash_job(rows[0].node)
+        let (path, identity, target) = match job {
+            .Trash { path, identity, target, .. } => (path, identity, target)
+            _ => { assert false; return }
+        }
+        // Replace the scanned directory with a symlink pointing to a decoy directory.
+        assert run_tool("mv", [nm.clone(), "$root/app/old_nm"]) == ""
+        assert run_tool("ln", ["-s", decoy, nm.clone()]) == ""
+        match perform_trash(path, identity, target, root) {
+            .Refused(_) => {}
+            _ => assert false
+        }
+        // Restore real dir, then insert a .git checkout inside it.
+        assert run_tool("rm", [nm.clone()]) == ""
+        assert run_tool("mv", ["$root/app/old_nm", nm.clone()]) == ""
+        put("$nm/sub/.git/config")?
+        match perform_trash(path, identity, target, root) {
+            .Refused(_) => {}
+            _ => assert false
+        }
+    }
+}
+
+test "CLI marks non-UTF-8 paths and refuses to move them" {
+    let d = Disk.new("/tmp/root", 1_700_000_000)
+    d.record_refused = true
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("bad_")
+    bad.push_byte(0xFF)
+    bad.push_str("_nm")
+    let name_len = bad.len().to_u16()
+    d.names.push_bytes(bad.view_of())
+    d.nodes.push(Node { dir: true, parent: 0, name_at: 0, name_len, bytes: 4096, role: BLOAT })
+    d.nodes[0].first = 1
+    d.nodes[0].bytes = 4096
+    d.items.push(Item { node: 1, kind: .Node, touched: 1_700_000_000 })
+    assert !d.path_utf8_valid(1)
+    let rows = collect_candidates(mut d, CliFilters {})
+    assert rows.len() == 1
+    assert !rows[0].path_valid_utf8
+    assert !rows[0].can_move
+    assert rows[0].reason == "invalid_utf8_path"
+    assert rows[0].path_bytes_hex.contains("ff")
+    let json = format_list_json(d, 0, false, rows.view_of())
+    let _ = std.json.decode<std.json.Value>(json)?
+    assert json.contains("\"path_valid_utf8\":false")
+    assert json.contains("\"path_bytes_hex\":")
+}
+
+test "CLI target mode, filters, symlink parent resolution, and final link preservation" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-cli-sym")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let real_home = "$root/real/home"
+        let up_link = "$root/up"
+        put("$real_home/Downloads/CMakeCache.txt")?
+        put("$real_home/Downloads/keep")?
+        put("$real_home/app/node_modules/pkg/data")?
+        std.sys.Fs.write("$real_home/app/package.json", [123, 125])?
+        assert run_tool("ln", ["-s", "$root/real", up_link.clone()]) == ""
+        assert run_tool("ln", ["-s", "$real_home/app/node_modules", "$real_home/app/link_nm"]) == ""
+
+        // Resolving parent maps symlinked parent to real path, keeping target name intact.
+        let resolved_parent = resolve_target_parent("$up_link/home/app/node_modules")
+        assert resolved_parent == "$real_home/app/node_modules"
+        // Final symlink component must NOT be followed to its target directory.
+        let resolved_link = resolve_target_parent("$up_link/home/app/link_nm")
+        assert resolved_link == "$real_home/app/link_nm"
+
+        // Resolving both root and home protects Downloads even when invoked via symlinked parent.
+        let r_root = match resolve_cli_real_root("$up_link/home") {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        let r_home = resolve_cli_home("$up_link/home")
+        assert r_root == real_home && r_home == real_home
+        assert home_folder("$r_root/Downloads", r_home)
+
+        // Exact target filtered out by kind/size/age must not match filters.
+        let f_kind = CliFilters { kinds: [.Rust] }
+        assert !f_kind.matches(.Node, 4096, 1_000, 2_000)
+        let f_size = CliFilters { min_size: 1_000_000 }
+        assert !f_size.matches(.Node, 4096, 1_000, 2_000)
+        let f_age = CliFilters { older_than_secs: 30 * 86_400 }
+        assert !f_age.matches(.Node, 4096, 1_900, 2_000)
+    }
+}

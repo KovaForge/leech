@@ -6,6 +6,12 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let win = std.os.target_os() == 2
         let home = if win { std.text.replace(std.sys.Env.var("USERPROFILE") ?? "", "\\", "/") } else { std.sys.Env.var("HOME") ?? (if std.os.linux() { "" } else { "/" }) }
+        if !args.is_empty() {
+            let first = args[0]
+            if first == "--help" || first == "-h" || first == "--version" || first == "-V" || first == "list" || first == "clean" {
+                return cli_main(home)
+            }
+        }
         if std.os.target_os() == 1 && args.len() == 1 {
             if args[0] == "--menu-bar" { return Skin.menu_bar().to_u8() }
             if args[0] == "--menu-scan" {
@@ -128,6 +134,26 @@ fn personal_path(path: str, home: str) -> bool needs { std.os.Libc } {
     dir == home && std.os.lstat_code("$home/.git", mut st) == std.os.ENOENT
 }
 
+enum TrashOutcome { Moved, Refused(str), Failed(str) }
+
+/// Runs the same last-second identity and protection checks as the window before calling Trash.
+fn perform_trash(path: str, identity: EntryId, target: TrashTarget, home: str) -> TrashOutcome needs { std.sys.Process, std.sys.Fs, std.os.Libc, Folder } {
+    if std.os.target_os() == 2 { return .Refused("Use File Explorer to review this folder.") }
+    let name = usual_path(path)
+    let valid = match target {
+        .Cache => !home_folder(name, home) && same_cache(name, identity)
+        .File => personal_path(name, home) && same_entry(name, identity, true)
+        .Folder { bytes, files, since } => personal_path(name, home) && same_folder(name, identity, bytes, files) &&
+            !changed_since(name, since) && personal_path(name, home)
+    }
+    if !valid { return .Refused("Item changed or protected. Rescan before cleanup.") }
+    if std.os.linux() && (!name.starts_with("/") || name.contains("�")) {
+        return .Refused("Cannot safely move this path to Trash")
+    }
+    let problem = trash_path(name)
+    if problem == "" { .Moved } else { .Failed(problem) }
+}
+
 /// Runs the slow desktop tools away from the window's thread.
 fn work_off(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>, home: str, closing: std.sync.Atomic<bool>) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, Folder, Volume } {
     loop {
@@ -152,16 +178,11 @@ fn work_off(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Done>, home: 
                 let _ = results.try_send(.Checked { node, review })
             }
             .Trash { node, path, identity, target } => {
-                let name = usual_path(path)
-                let valid = match target {
-                    .Cache => !home_folder(name, home) && same_cache(name, identity)
-                    .File => personal_path(name, home) && same_entry(name, identity, true)
-                    .Folder { bytes, files, since } => personal_path(name, home) && same_folder(name, identity, bytes, files) &&
-                        !changed_since(name, since) && personal_path(name, home)
+                let problem = match perform_trash(path, identity, target, home) {
+                    .Moved => ""
+                    .Refused(msg) => msg
+                    .Failed(msg) => msg
                 }
-                let problem = if std.os.target_os() == 2 { "Use File Explorer to review this folder." }
-                    else if valid { trash_path(name) }
-                    else { "Item changed or protected. Rescan before cleanup." }
                 let _ = results.try_send(.Trashed { node, problem })
             }
             .Reveal { path } => {

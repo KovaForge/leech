@@ -1,0 +1,908 @@
+/// Headless command-line access for scripts and agents (`list`, `clean`, `--help`, `--version`).
+/// Uses the same scanner, `Disk.can_trash`, and `perform_trash` rules as the window.
+namespace leech
+
+pub const CLI_SCHEMA_VERSION: u64 = 1
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_PARTIAL_OR_FAILED: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+
+pub struct CliFilters {
+    kinds: Vec<Kind> = []
+    min_size: u64 = 0
+    older_than_secs: u64 = 0
+}
+
+pub enum CliCmd {
+    Help(str),
+    Version,
+    List { root: str, json: bool, filters: CliFilters },
+    Clean { root: str, json: bool, apply: bool, filters: CliFilters, target_mode: bool, targets: Vec<str>, bad_targets: Vec<str> },
+}
+
+pub struct CandidateRow {
+    node: u32
+    path: str
+    path_valid_utf8: bool
+    path_bytes_hex: str = ""
+    kind: Kind
+    bytes: u64
+    modified_unix: u32
+    age_days: u64
+    remedy: str
+    can_move: bool
+    reason: str = ""
+    detail: str = ""
+}
+
+pub struct CleanRow {
+    path: str
+    path_valid_utf8: bool
+    path_bytes_hex: str = ""
+    kind: str
+    bytes: u64
+    age_days: u64
+    status: str
+    reason: str = ""
+    detail: str = ""
+}
+
+priv fn cli_help() -> str {
+    "leech $VERSION - find and safely Trash disk bloat\n\nUsage:\n  leech [path]                   Open the graphical explorer\n  leech <path> --time            Print scan timing and totals per kind\n  leech list [path] [options]    List cleanup candidates (no window)\n  leech clean [path] [options]   Preview or move eligible candidates to Trash\n  leech --help, -h               Show this help\n  leech --version, -V            Show version\n\nSubcommands (use ./list or ./clean to open a folder with that name):\n  list   Scan and report candidates as a table or JSON (--json)\n  clean  Dry run by default; pass --apply to move eligible candidates to Trash\n         Omitting [path] scans your whole home folder (or / if unavailable).\n\nFilter options:\n  --kind <id>          Filter by kind id (repeatable)\n  --min-size <size>    Minimum bytes (e.g. 100MB, 1GiB, 500000)\n  --older-than <age>   Minimum age (days if bare, or s, h, d, w; e.g. 30d)\n\nKind ids:\n  node, rust, web, python, go, java, flutter, cpp, terraform,\n  packages, xcode, models, caches, trash, worktree\n\nExit codes:\n  0  Success (complete scan, no refusals or failures)\n  1  Partial scan (unreadable/skipped entries) or refused/failed item\n  2  Usage error (bad flags, unknown kind, invalid size or age)\n"
+}
+
+priv fn list_help() -> str {
+    "Usage: leech list [path] [--json] [--kind <id>]... [--min-size <size>] [--older-than <age>]\n\nLists cleanup candidates without opening a window.\nOutputs a readable table by default, or versioned JSON (schema_version: 1) with --json.\nResults go to stdout; warnings and errors go to stderr.\n\nExit codes: 0 success, 1 partial or failed scan, 2 usage error.\n"
+}
+
+priv fn clean_help() -> str {
+    "Usage: leech clean [path] [--apply] [--json] [--kind <id>]... [--min-size <size>] [--older-than <age>] [--path <target>]... [-- <target>...]\n\nDry run by default. Moves eligible candidates to the Trash only with --apply.\nOmitting [path] scans your whole home folder (or / if unavailable).\nUses the same safety rules and last-second re-checks as the window.\nFilters apply to exact targets too; mismatched targets are refused.\nNever deletes permanently and never empties the Trash.\n\nExit codes: 0 success, 1 partial scan or refused/failed item, 2 usage error.\n"
+}
+
+/// Parses raw byte CLI arguments into a `CliCmd`, preserving invalid UTF-8 targets safely.
+pub fn parse_cli_args(raw_args: [std.bytes.Bytes], default_root: str, pwd: str) -> Result<CliCmd, str> {
+    if raw_args.len() == 0 { return .Ok(.Help(cli_help())) }
+    let first = try { std.text.from_utf8_slice(raw_args[0].view_of())? } catch {
+        std.Malformed { .. } => return .Err("invalid UTF-8 in command name")
+    }
+    if first == "--help" || first == "-h" { return .Ok(.Help(cli_help())) }
+    if first == "--version" || first == "-V" { return .Ok(.Version) }
+    if first != "list" && first != "clean" { return .Err("unknown command: $first") }
+    let is_clean = first == "clean"
+    let json = false
+    let apply = false
+    let filters = CliFilters {}
+    let root = ""
+    let has_root = false
+    let targets: Vec<str> = []
+    let bad_targets: Vec<str> = []
+    let target_mode = false
+    let after_sep = false
+    let i: u64 = 1
+    while i < raw_args.len() {
+        let arg_bytes = raw_args[i].view_of()
+        let utf8_ok = try { std.bytes.validate_utf8(arg_bytes)?; true } catch { std.Malformed { .. } => false }
+        if after_sep {
+            if !is_clean { return .Err("unexpected extra argument for list") }
+            if arg_bytes.len() == 0 { return .Err("target path cannot be empty") }
+            target_mode = true
+            if utf8_ok {
+                let s = std.text.from_utf8_lossy(arg_bytes)
+                let resolved = match resolve_cli_path(s, pwd) {
+                    .Ok(p) => p
+                    .Err(msg) => return .Err(msg)
+                }
+                targets.push(resolved)
+            } else {
+                bad_targets.push(std.enc.hex_str(arg_bytes))
+            }
+            i += 1
+            continue
+        }
+        if !utf8_ok {
+            if is_clean && has_root {
+                target_mode = true
+                bad_targets.push(std.enc.hex_str(arg_bytes))
+                i += 1
+                continue
+            }
+            return .Err("path argument contains invalid UTF-8 bytes")
+        }
+        let arg = std.text.from_utf8_lossy(arg_bytes)
+        if arg == "--" {
+            after_sep = true
+            if is_clean { target_mode = true }
+            i += 1
+            continue
+        }
+        if arg == "--help" || arg == "-h" {
+            return .Ok(.Help(if is_clean { clean_help() } else { list_help() }))
+        }
+        if arg == "--version" || arg == "-V" { return .Ok(.Version) }
+        if arg == "--json" { json = true; i += 1; continue }
+        if arg == "--apply" {
+            if !is_clean { return .Err("--apply is only valid with clean") }
+            apply = true
+            i += 1
+            continue
+        }
+        if arg == "--kind" || arg.starts_with("--kind=") {
+            let val = if arg == "--kind" {
+                i += 1
+                if i >= raw_args.len() { return .Err("--kind requires a kind id") }
+                try { std.text.from_utf8_slice(raw_args[i].view_of())? } catch { std.Malformed { .. } => return .Err("invalid UTF-8 for --kind") }
+            } else { arg[7..arg.len()].clone() }
+            let .Some(k) = kind_from_id(std.text.ascii_lower_str(val.trim())) else {
+                return .Err("unknown kind id: $val")
+            }
+            if !filters.kinds.contains(k) { filters.kinds.push(k) }
+            i += 1
+            continue
+        }
+        if arg == "--min-size" || arg.starts_with("--min-size=") {
+            let val = if arg == "--min-size" {
+                i += 1
+                if i >= raw_args.len() { return .Err("--min-size requires a size") }
+                try { std.text.from_utf8_slice(raw_args[i].view_of())? } catch { std.Malformed { .. } => return .Err("invalid UTF-8 for --min-size") }
+            } else { arg[11..arg.len()].clone() }
+            let .Some(n) = parse_size(val) else { return .Err("invalid --min-size value: $val") }
+            filters.min_size = n
+            i += 1
+            continue
+        }
+        if arg == "--older-than" || arg.starts_with("--older-than=") {
+            let val = if arg == "--older-than" {
+                i += 1
+                if i >= raw_args.len() { return .Err("--older-than requires an age (e.g. 30d)") }
+                try { std.text.from_utf8_slice(raw_args[i].view_of())? } catch { std.Malformed { .. } => return .Err("invalid UTF-8 for --older-than") }
+            } else { arg[13..arg.len()].clone() }
+            let .Some(secs) = parse_age_secs(val) else { return .Err("invalid --older-than value: $val") }
+            filters.older_than_secs = secs
+            i += 1
+            continue
+        }
+        if arg == "--path" || arg.starts_with("--path=") {
+            if !is_clean { return .Err("--path is only valid with clean") }
+            let p_bytes = if arg == "--path" {
+                i += 1
+                if i >= raw_args.len() { return .Err("--path requires a path") }
+                raw_args[i].view_of()
+            } else {
+                arg_bytes[7..arg_bytes.len()]
+            }
+            if p_bytes.len() == 0 { return .Err("target path cannot be empty") }
+            target_mode = true
+            let p_ok = try { std.bytes.validate_utf8(p_bytes)?; true } catch { std.Malformed { .. } => false }
+            if p_ok {
+                let resolved = match resolve_cli_path(std.text.from_utf8_lossy(p_bytes), pwd) {
+                    .Ok(p) => p
+                    .Err(msg) => return .Err(msg)
+                }
+                targets.push(resolved)
+            } else {
+                bad_targets.push(std.enc.hex_str(p_bytes))
+            }
+            i += 1
+            continue
+        }
+        if arg.starts_with("-") && arg != "-" {
+            return .Err("unknown option: $arg")
+        }
+        if !has_root {
+            if arg.is_empty() { return .Err("root path cannot be empty") }
+            root = match resolve_cli_path(arg, pwd) {
+                .Ok(p) => p
+                .Err(msg) => return .Err(msg)
+            }
+            has_root = true
+        } else if is_clean {
+            if arg.is_empty() { return .Err("target path cannot be empty") }
+            target_mode = true
+            let resolved = match resolve_cli_path(arg, pwd) {
+                .Ok(p) => p
+                .Err(msg) => return .Err(msg)
+            }
+            targets.push(resolved)
+        } else {
+            return .Err("unexpected argument: $arg")
+        }
+        i += 1
+    }
+    if is_clean && target_mode && targets.is_empty() && bad_targets.is_empty() {
+        return .Err("missing target path after --")
+    }
+    let chosen_root = if has_root {
+        root
+    } else {
+        if default_root.is_empty() { return .Err("root path cannot be empty") }
+        match resolve_cli_path(default_root, pwd) {
+            .Ok(p) => p
+            .Err(msg) => return .Err(msg)
+        }
+    }
+    if is_clean {
+        .Ok(.Clean { root: chosen_root, json, apply, filters, target_mode, targets, bad_targets })
+    } else {
+        .Ok(.List { root: chosen_root, json, filters })
+    }
+}
+
+priv fn resolve_cli_path(raw: str, pwd: str) -> Result<str, str> {
+    if raw.is_empty() { return .Err("path cannot be empty") }
+    if std.os.target_os() == 2 {
+        if pwd.is_empty() && !raw.starts_with("/") { return .Err("could not determine current working directory") }
+        return .Ok(windows_root(raw, pwd))
+    }
+    if raw.starts_with("/") { .Ok(std.path.normalize(raw)) }
+    else if pwd.is_empty() { .Err("could not determine current working directory") }
+    else { .Ok(std.path.normalize(std.path.join(pwd, raw))) }
+}
+
+priv fn resolve_cli_real_root(path: str) -> Result<str, str> needs { std.os.Libc } {
+    if path.is_empty() { return .Err("root path cannot be empty") }
+    if std.os.linux() {
+        match canonical_linux_path(path, true) {
+            .Some(real) => .Ok(real)
+            .None => .Err("could not resolve path: $path")
+        }
+    } else {
+        .Ok(real_root(path))
+    }
+}
+
+priv fn resolve_cli_home(home: str) -> str needs { std.os.Libc } {
+    if home.is_empty() { return "" }
+    if std.os.linux() {
+        canonical_linux_path(home, true) ?? std.path.normalize(home)
+    } else {
+        home.clone()
+    }
+}
+
+/// Resolves symlinked parent directories for an exact target without following the target's final link.
+pub fn resolve_target_parent(target: str) -> str needs { std.os.Libc } {
+    if !std.os.linux() || target == "/" || !target.starts_with("/") { return target.clone() }
+    let clean = std.path.normalize(target)
+    if clean == "/" || !clean.starts_with("/") { return clean }
+    let slash: u64 = 0
+    for i in 0..clean.len() {
+        if clean.byte(i) == 47 { slash = i }
+    }
+    let parent = if slash == 0 { "/" } else { clean[0..slash].clone() }
+    let name = clean[slash + 1..clean.len()].clone()
+    if name.is_empty() { return clean }
+    match canonical_linux_path(parent, true) {
+        .Some(real_parent) => if real_parent == "/" { "/$name" } else { "$real_parent/$name" }
+        .None => clean
+    }
+}
+
+/// Parses byte sizes such as `500`, `10KB`, `10KiB`, `100M`, `1.5GB`, `2GiB`.
+pub fn parse_size(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let split = s.len()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || b == 46) { split = i; break }
+    }
+    if split == 0 { return .None }
+    let num_s = s[0..split].clone()
+    let unit = std.text.ascii_lower_str(s[split..s.len()].trim())
+    let mult: u64 = match unit {
+        "" | "b" => 1
+        "k" | "kb" => 1_000
+        "ki" | "kib" => 1_024
+        "m" | "mb" => 1_000_000
+        "mi" | "mib" => 1_048_576
+        "g" | "gb" => 1_000_000_000
+        "gi" | "gib" => 1_073_741_824
+        "t" | "tb" => 1_000_000_000_000
+        "ti" | "tib" => 1_099_511_627_776
+        _ => return .None
+    }
+    if !num_s.contains(".") {
+        let n = try { std.num.parse_u64(num_s)? } catch { Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        if mult > 0 && n > std.u64.MAX / mult { return .None }
+        return .Some(n * mult)
+    }
+    let f = try { std.num.parse_f64(num_s)? } catch { Malformed { .. } => return .None }
+    if !(f >= 0.0) || f != f { return .None }
+    let prod = f * mult.to_f64()
+    if prod > std.u64.MAX.to_f64() { return .None }
+    .Some(prod.to_u64())
+}
+
+/// Parses age durations: bare integer means days; suffixes `s`, `h`, `d`, `w`.
+pub fn parse_age_secs(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let split = s.len()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 48 && b <= 57) { split = i; break }
+    }
+    if split == 0 { return .None }
+    let n = try { std.num.parse_u64(s[0..split].clone())? } catch { Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let unit = std.text.ascii_lower_str(s[split..s.len()].trim())
+    let mult: u64 = match unit {
+        "" | "d" | "day" | "days" => 86_400
+        "w" | "week" | "weeks" => 604_800
+        "h" | "hr" | "hour" | "hours" => 3_600
+        "s" | "sec" | "secs" => 1
+        _ => return .None
+    }
+    if n > std.u64.MAX / mult { return .None }
+    .Some(n * mult)
+}
+
+fn CliFilters.matches(f: CliFilters, kind: Kind, bytes: u64, touched: u32, now: u32) -> bool {
+    if !f.kinds.is_empty() && !f.kinds.contains(kind) { return false }
+    if bytes < f.min_size { return false }
+    if f.older_than_secs > 0 && now.saturating_sub(touched).to_u64() < f.older_than_secs { return false }
+    true
+}
+
+priv fn cli_main(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc, Folder, Volume } {
+    let default_root = if std.os.target_os() == 2 { windows_start(home) }
+        else if std.os.linux() { linux_start(home) } else { "/" }
+    let pwd = try { std.sys.cwd()? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("leech: could not determine current working directory")
+            return EXIT_PARTIAL_OR_FAILED
+        }
+    }
+    let raw = std.os.args_bytes()
+    let cmd = match parse_cli_args(raw.view_of(), default_root, pwd) {
+        .Ok(c) => c
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("leech: $msg")
+            return EXIT_USAGE
+        }
+    }
+    match move cmd {
+        .Help(text) => write_cli_out(text)
+        .Version => write_cli_out("leech $VERSION\n")
+        .List { root, json, filters } => run_cli_list(root, home, json, filters)
+        .Clean { root, json, apply, filters, target_mode, targets, bad_targets } => run_cli_clean(root, home, json, apply, filters, target_mode, targets, bad_targets)
+    }
+}
+
+priv fn write_cli_out(text: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)?; EXIT_OK } catch { std.sys.IoError { .. } => EXIT_PARTIAL_OR_FAILED }
+}
+
+priv fn cli_scan(root: str, home: str, now: u32) -> (Disk, u64) needs { std.sys.Env, std.tasks.Tasks, std.os.Libc, Folder } {
+    let d = Disk.new(real_root(root), now)
+    d.home = home.clone()
+    d.record_refused = true
+    let scan = Scan.new()
+    scan.linux_environment()
+    defer (move scan).close()
+    let start = std.perf.now_ns()
+    let scan_root = d.root.clone()
+    scope {
+        let reader = fork { scan.run(scan_root) }
+        while scan.merge_into(mut d, 1_000_000_000) {
+            let _ = try { std.tasks.sleep(std.time.millis(2))? } catch { std.tasks.Cancelled { .. } => break }
+        }
+        reader.join_ok()
+    }
+    d.finish()
+    let elapsed_ms = (std.perf.now_ns() - start) / 1_000_000
+    (move d, elapsed_ms)
+}
+
+/// Evaluates candidate eligibility using `Disk.can_trash` and explains any refusal.
+pub fn collect_candidates(mut d: Disk, filters: CliFilters) -> Vec<CandidateRow> {
+    let out: Vec<CandidateRow> = []
+    d.measure(Filters {}, 0)
+    for it in d.items {
+        if it.gone { continue }
+        let bytes = d.bytes(it.node)
+        if !filters.matches(it.kind, bytes, it.touched, d.now) { continue }
+        let path = d.path(it.node)
+        let valid_utf8 = d.path_utf8_valid(it.node)
+        let hex = if valid_utf8 { "" } else { std.enc.hex_str(d.path_raw_bytes(it.node).view_of()) }
+        let (can_move, reason, detail) = candidate_eligibility(d, it, path, valid_utf8)
+        out.push(CandidateRow {
+            node: it.node, path, path_valid_utf8: valid_utf8, path_bytes_hex: hex.clone()
+            kind: it.kind, bytes, modified_unix: it.touched, age_days: it.age_days(d.now)
+            remedy: it.kind.remedy(), can_move, reason, detail
+        })
+    }
+    for r in d.refused {
+        let bytes = d.bytes(r.node)
+        if !filters.matches(r.kind, bytes, r.touched, d.now) { continue }
+        let path = d.path(r.node)
+        let valid_utf8 = d.path_utf8_valid(r.node)
+        let hex = if valid_utf8 { "" } else { std.enc.hex_str(d.path_raw_bytes(r.node).view_of()) }
+        let reason = if !valid_utf8 { "invalid_utf8_path" } else { r.reason.clone() }
+        let detail = if !valid_utf8 { "Path contains invalid UTF-8 bytes and cannot be moved safely" } else { r.detail.clone() }
+        out.push(CandidateRow {
+            node: r.node, path, path_valid_utf8: valid_utf8, path_bytes_hex: hex.clone()
+            kind: r.kind, bytes, modified_unix: r.touched, age_days: d.now.saturating_sub(r.touched).to_u64() / 86400
+            remedy: r.kind.remedy(), can_move: false, reason, detail
+        })
+    }
+    out.sort_by { (a: CandidateRow, b: CandidateRow) -> Ordering =>
+        let by_size = b.bytes.cmp(a.bytes)
+        if by_size == .Equal { a.path.cmp(b.path) } else { by_size }
+    }
+    out
+}
+
+priv fn candidate_eligibility(d: Disk, it: Item, path: str, valid_utf8: bool) -> (bool, str, str) {
+    if !valid_utf8 || path.contains("�") {
+        return (false, "invalid_utf8_path", "Path contains invalid UTF-8 bytes and cannot be moved safely")
+    }
+    if std.os.target_os() == 2 {
+        return (false, "unsupported_platform", "Use File Explorer to review this folder.")
+    }
+    if it.inspect_only {
+        return (false, "managed_by_package_tool", "Managed by a package tool; remove with the owning tool")
+    }
+    if it.kind == .Trash {
+        return (false, "trash", "Empty the Trash to free the space")
+    }
+    if it.kind == .Tree {
+        return (false, "git_worktree", "Git worktree; check local changes and pull requests first")
+    }
+    if home_folder(path, d.home) {
+        return (false, "home_or_standard_folder", "Home or standard desktop folder cannot move as a whole")
+    }
+    let folder = d.nodes[it.node.to_u64()]
+    if folder.role == MANAGED_DATA {
+        return (false, "managed_by_package_tool", "Managed by a package tool")
+    }
+    if folder.contains_managed {
+        return (false, "contains_managed_data", "Contains a package manager or protected folder")
+    }
+    if folder.incomplete {
+        return (false, "incomplete", "Folder contains an unreadable child, mount, or snapshot")
+    }
+    if it.node == 0 {
+        return (false, "scan_root", "Scan root cannot move as a whole")
+    }
+    if d.bytes(it.node) == 0 {
+        return (false, "empty", "Folder is empty")
+    }
+    if !d.can_trash(it.node) {
+        return (false, "ineligible", "Not eligible to move to Trash")
+    }
+    (true, "", "")
+}
+
+fn Disk.find_node_by_path(d: Disk, target: str) -> Option<u32> {
+    if target == d.root { return .Some(0) }
+    let prefix = if d.root.ends_with("/") { d.root.clone() } else { "${d.root}/" }
+    if !target.starts_with(prefix) { return .None }
+    let rel = target[prefix.len()..target.len()].clone()
+    if rel.is_empty() { return .Some(0) }
+    let at: u32 = 0
+    for seg in rel.split("/") {
+        if seg.is_empty() { continue }
+        let found = NONE
+        let kid = d.nodes[at.to_u64()].first
+        while kid != NONE {
+            if d.name(kid) == seg { found = kid; break }
+            kid = d.nodes[kid.to_u64()].next
+        }
+        if found == NONE { return .None }
+        at = found
+    }
+    .Some(at)
+}
+
+priv fn diagnose_non_candidate(d: Disk, node: u32, path: str) -> (str, str, str) {
+    if !d.path_utf8_valid(node) || path.contains("�") {
+        return ("unknown", "invalid_utf8_path", "Path contains invalid UTF-8 bytes and cannot be moved safely")
+    }
+    let n = d.nodes[node.to_u64()]
+    if (n.marks & GIT) != 0 {
+        return ("git_checkout", "git_checkout", "Git checkout; not a cleanup candidate")
+    }
+    if home_folder(path, d.home) {
+        return ("unknown", "home_or_standard_folder", "Home or standard desktop folder cannot move as a whole")
+    }
+    if n.role == MANAGED_DATA {
+        return ("packages", "managed_by_package_tool", "Managed by a package tool or protected state")
+    }
+    if n.contains_managed {
+        return ("unknown", "contains_managed_data", "Contains a package manager or protected folder")
+    }
+    if n.protected {
+        return ("unknown", "protected", "Protected folder; not eligible for cleanup")
+    }
+    if n.incomplete {
+        return ("unknown", "incomplete", "Folder contains an unreadable child, mount, or snapshot")
+    }
+    ("unknown", "not_a_candidate", "Path is not a recognized cleanup candidate")
+}
+
+priv fn run_cli_list(root: str, home: str, json: bool, filters: CliFilters) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, Folder } {
+    if !(std.sys.Fs.exists(root) ?? false) {
+        std.sys.Stdio.eprintln("leech: $root does not exist")
+        return EXIT_PARTIAL_OR_FAILED
+    }
+    let scan_root = match resolve_cli_real_root(root) {
+        .Ok(p) => p
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("leech: $msg")
+            return EXIT_PARTIAL_OR_FAILED
+        }
+    }
+    let real_home = resolve_cli_home(home)
+    let now = seconds_now()
+    let (d, scan_ms) = cli_scan(scan_root, real_home, now)
+    let partial = d.nodes[0].incomplete || d.denied > 0 || d.skipped > 0
+    let rows = collect_candidates(mut d, filters)
+    let out = if json { format_list_json(d, scan_ms, partial, rows.view_of()) }
+        else { format_list_table(d, scan_ms, partial, rows.view_of()) }
+    if partial && !json {
+        std.sys.Stdio.eprintln("leech: warning: partial scan (${d.denied} unreadable, ${d.skipped} skipped)")
+    }
+    if write_cli_out(out) != EXIT_OK { return EXIT_PARTIAL_OR_FAILED }
+    if partial { EXIT_PARTIAL_OR_FAILED } else { EXIT_OK }
+}
+
+priv fn run_cli_clean(root: str, home: str, json: bool, apply: bool, filters: CliFilters, target_mode: bool, targets: Vec<str>, bad_targets: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc, Folder } {
+    if target_mode && targets.is_empty() && bad_targets.is_empty() {
+        std.sys.Stdio.eprintln("leech: missing target path")
+        return EXIT_USAGE
+    }
+    if !(std.sys.Fs.exists(root) ?? false) {
+        std.sys.Stdio.eprintln("leech: $root does not exist")
+        return EXIT_PARTIAL_OR_FAILED
+    }
+    let scan_root = match resolve_cli_real_root(root) {
+        .Ok(p) => p
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("leech: $msg")
+            return EXIT_PARTIAL_OR_FAILED
+        }
+    }
+    let real_home = resolve_cli_home(home)
+    let now = seconds_now()
+    let (d, scan_ms) = cli_scan(scan_root, real_home, now)
+    let partial = d.nodes[0].incomplete || d.denied > 0 || d.skipped > 0
+    let candidates = collect_candidates(mut d, CliFilters {})
+    let results: Vec<CleanRow> = []
+    let seen: std.Set<str> = std.Set.new()
+    let had_issue = false
+
+    for hex in bad_targets {
+        had_issue = true
+        results.push(CleanRow {
+            path: "", path_valid_utf8: false, path_bytes_hex: hex.clone()
+            kind: "unknown", bytes: 0, age_days: 0, status: "refused"
+            reason: "invalid_utf8_path", detail: "Exact target path contains invalid UTF-8 bytes"
+        })
+    }
+
+    if target_mode {
+        let by_path: std.Map<str, u64> = std.Map.new()
+        for i in 0..candidates.len() { by_path.insert(candidates[i].path.clone(), i) }
+        for target_in in targets {
+            let raw_target = resolve_target_parent(target_in)
+            if !seen.insert(raw_target.clone()) { continue }
+            if by_path.lookup(raw_target) is .Some(idx) {
+                let row = candidates[idx]
+                if !filters.matches(row.kind, row.bytes, row.modified_unix, d.now) {
+                    had_issue = true
+                    results.push(CleanRow {
+                        path: row.path.clone(), path_valid_utf8: row.path_valid_utf8, path_bytes_hex: row.path_bytes_hex.clone()
+                        kind: row.kind.id(), bytes: row.bytes, age_days: row.age_days
+                        status: "refused", reason: "filtered_out", detail: "Target does not match the specified filters"
+                    })
+                    continue
+                }
+                let cr = apply_candidate(mut d, row, apply, real_home)
+                if cr.status == "refused" || cr.status == "failed" { had_issue = true }
+                results.push(move cr)
+                continue
+            }
+            had_issue = true
+            let prefix = if d.root.ends_with("/") { d.root.clone() } else { "${d.root}/" }
+            if raw_target != d.root && !raw_target.starts_with(prefix) {
+                results.push(CleanRow {
+                    path: raw_target.clone(), path_valid_utf8: !raw_target.contains("�")
+                    kind: "unknown", bytes: 0, age_days: 0, status: "refused"
+                    reason: "outside_root", detail: "Target path is outside scanned root"
+                })
+                continue
+            }
+            if d.find_node_by_path(raw_target) is .Some(node) {
+                let (kind_id, reason, detail) = diagnose_non_candidate(d, node, raw_target)
+                let valid = d.path_utf8_valid(node)
+                let hex = if valid { "" } else { std.enc.hex_str(d.path_raw_bytes(node).view_of()) }
+                results.push(CleanRow {
+                    path: raw_target.clone(), path_valid_utf8: valid, path_bytes_hex: hex.clone()
+                    kind: kind_id, bytes: d.bytes(node), age_days: 0, status: "refused", reason, detail
+                })
+            } else {
+                results.push(CleanRow {
+                    path: raw_target.clone(), path_valid_utf8: !raw_target.contains("�")
+                    kind: "unknown", bytes: 0, age_days: 0, status: "refused"
+                    reason: "not_found", detail: "Target path was not found in the scan"
+                })
+            }
+        }
+    } else {
+        let filtered = collect_candidates(mut d, filters)
+        for row in filtered {
+            if !seen.insert(row.path.clone()) { continue }
+            let cr = apply_candidate(mut d, row, apply, real_home)
+            if cr.status == "refused" || cr.status == "failed" { had_issue = true }
+            results.push(move cr)
+        }
+    }
+
+    let out = if json { format_clean_json(d, scan_ms, partial, apply, results.view_of()) }
+        else { format_clean_table(d, scan_ms, partial, apply, results.view_of()) }
+    if partial && !json {
+        std.sys.Stdio.eprintln("leech: warning: partial scan (${d.denied} unreadable, ${d.skipped} skipped)")
+    }
+    if write_cli_out(out) != EXIT_OK { return EXIT_PARTIAL_OR_FAILED }
+    if partial || had_issue { EXIT_PARTIAL_OR_FAILED } else { EXIT_OK }
+}
+
+priv fn apply_candidate(mut d: Disk, row: CandidateRow, apply: bool, home: str) -> CleanRow needs { std.sys.Process, std.sys.Fs, std.os.Libc, Folder } {
+    if !row.can_move {
+        return CleanRow {
+            path: row.path.clone(), path_valid_utf8: row.path_valid_utf8, path_bytes_hex: row.path_bytes_hex.clone()
+            kind: row.kind.id(), bytes: row.bytes, age_days: row.age_days
+            status: "refused", reason: row.reason.clone(), detail: row.detail.clone()
+        }
+    }
+    if !apply {
+        return CleanRow {
+            path: row.path.clone(), path_valid_utf8: row.path_valid_utf8, path_bytes_hex: row.path_bytes_hex.clone()
+            kind: row.kind.id(), bytes: row.bytes, age_days: row.age_days, status: "would_move"
+        }
+    }
+    if !d.path_utf8_valid(row.node) {
+        return CleanRow {
+            path: row.path.clone(), path_valid_utf8: false, path_bytes_hex: row.path_bytes_hex.clone()
+            kind: row.kind.id(), bytes: row.bytes, age_days: row.age_days
+            status: "refused", reason: "invalid_utf8_path", detail: "Path contains invalid UTF-8 bytes and cannot be moved safely"
+        }
+    }
+    d.measure(Filters {}, 0)
+    if !d.can_trash(row.node) {
+        return CleanRow {
+            path: row.path.clone(), path_valid_utf8: row.path_valid_utf8, path_bytes_hex: row.path_bytes_hex.clone()
+            kind: row.kind.id(), bytes: row.bytes, age_days: row.age_days
+            status: "refused", reason: "ineligible", detail: "Candidate is no longer eligible to move to Trash"
+        }
+    }
+    match d.trash_job(row.node) {
+        .Trash { path, identity, target, .. } => match perform_trash(path, identity, target, home) {
+            .Moved => CleanRow {
+                path: row.path.clone(), path_valid_utf8: row.path_valid_utf8, path_bytes_hex: row.path_bytes_hex.clone()
+                kind: row.kind.id(), bytes: row.bytes, age_days: row.age_days, status: "moved"
+            }
+            .Refused(msg) => CleanRow {
+                path: row.path.clone(), path_valid_utf8: row.path_valid_utf8, path_bytes_hex: row.path_bytes_hex.clone()
+                kind: row.kind.id(), bytes: row.bytes, age_days: row.age_days
+                status: "refused", reason: "recheck_failed", detail: msg
+            }
+            .Failed(msg) => CleanRow {
+                path: row.path.clone(), path_valid_utf8: row.path_valid_utf8, path_bytes_hex: row.path_bytes_hex.clone()
+                kind: row.kind.id(), bytes: row.bytes, age_days: row.age_days
+                status: "failed", reason: "trash_failed", detail: msg
+            }
+        }
+        _ => CleanRow {
+            path: row.path.clone(), path_valid_utf8: row.path_valid_utf8, path_bytes_hex: row.path_bytes_hex.clone()
+            kind: row.kind.id(), bytes: row.bytes, age_days: row.age_days
+            status: "refused", reason: "ineligible", detail: "Could not build Trash job"
+        }
+    }
+}
+
+priv fn push_json_opt_str(mut b: std.bytes.Bytes, s: str) {
+    if s.is_empty() { b.push_str("null") } else { std.json.push_str(mut b, s) }
+}
+
+priv fn format_list_json(d: Disk, scan_ms: u64, partial: bool, rows: [CandidateRow]) -> str {
+    let candidate_bytes: u64 = 0
+    let movable_bytes: u64 = 0
+    let movable_count: u64 = 0
+    let refused_count: u64 = 0
+    for r in rows {
+        candidate_bytes += r.bytes
+        if r.can_move { movable_count += 1; movable_bytes += r.bytes }
+        else { refused_count += 1 }
+    }
+    let b = std.bytes.Bytes.with_capacity(512 + rows.len() * 220)
+    b.push_str("{\"schema_version\":")
+    b.push_u64(CLI_SCHEMA_VERSION)
+    b.push_str(",\"command\":\"list\",\"root\":")
+    std.json.push_str(mut b, d.root)
+    b.push_str(",\"scan_ms\":")
+    b.push_u64(scan_ms)
+    b.push_str(",\"partial\":")
+    b.push_str(if partial { "true" } else { "false" })
+    b.push_str(",\"files\":")
+    b.push_u64(d.files)
+    b.push_str(",\"nodes\":")
+    b.push_u64(d.nodes.len())
+    b.push_str(",\"unreadable_count\":")
+    b.push_u64(d.denied)
+    b.push_str(",\"skipped_count\":")
+    b.push_u64(d.skipped)
+    b.push_str(",\"total_bytes\":")
+    b.push_u64(d.bytes(0))
+    b.push_str(",\"candidate_bytes\":")
+    b.push_u64(candidate_bytes)
+    b.push_str(",\"movable_bytes\":")
+    b.push_u64(movable_bytes)
+    b.push_str(",\"candidate_count\":")
+    b.push_u64(rows.len())
+    b.push_str(",\"movable_count\":")
+    b.push_u64(movable_count)
+    b.push_str(",\"refused_count\":")
+    b.push_u64(refused_count)
+    b.push_str(",\"items\":[")
+    for i in 0..rows.len() {
+        if i > 0 { b.push_byte(',') }
+        let r = rows[i]
+        b.push_str("{\"path\":")
+        std.json.push_str(mut b, r.path)
+        b.push_str(",\"path_valid_utf8\":")
+        b.push_str(if r.path_valid_utf8 { "true" } else { "false" })
+        if !r.path_valid_utf8 {
+            b.push_str(",\"path_bytes_hex\":")
+            std.json.push_str(mut b, r.path_bytes_hex)
+        }
+        b.push_str(",\"kind\":")
+        std.json.push_str(mut b, r.kind.id())
+        b.push_str(",\"label\":")
+        std.json.push_str(mut b, r.kind.label())
+        b.push_str(",\"bytes\":")
+        b.push_u64(r.bytes)
+        b.push_str(",\"modified_unix\":")
+        b.push_u64(r.modified_unix.to_u64())
+        b.push_str(",\"modified_rfc3339\":")
+        if r.modified_unix == 0 {
+            b.push_str("null")
+        } else {
+            let ts = std.time.format_rfc3339(std.time.Timestamp { ns: r.modified_unix.to_i64() * 1_000_000_000 })
+            std.json.push_str(mut b, ts)
+        }
+        b.push_str(",\"age_days\":")
+        b.push_u64(r.age_days)
+        b.push_str(",\"remedy\":")
+        std.json.push_str(mut b, r.remedy)
+        b.push_str(",\"can_move\":")
+        b.push_str(if r.can_move { "true" } else { "false" })
+        b.push_str(",\"reason\":")
+        push_json_opt_str(mut b, r.reason)
+        b.push_str(",\"reason_detail\":")
+        push_json_opt_str(mut b, r.detail)
+        b.push_byte('}')
+    }
+    b.push_str("]}\n")
+    try { b.to_str()? } catch { Malformed { .. } => "{}\n" }
+}
+
+priv fn format_clean_json(d: Disk, scan_ms: u64, partial: bool, apply: bool, rows: [CleanRow]) -> str {
+    let moved_count: u64 = 0
+    let would_move_count: u64 = 0
+    let refused_count: u64 = 0
+    let failed_count: u64 = 0
+    let moved_bytes: u64 = 0
+    let would_move_bytes: u64 = 0
+    for r in rows {
+        match r.status {
+            "moved" => { moved_count += 1; moved_bytes += r.bytes }
+            "would_move" => { would_move_count += 1; would_move_bytes += r.bytes }
+            "refused" => refused_count += 1
+            "failed" => failed_count += 1
+            _ => {}
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(512 + rows.len() * 180)
+    b.push_str("{\"schema_version\":")
+    b.push_u64(CLI_SCHEMA_VERSION)
+    b.push_str(",\"command\":\"clean\",\"root\":")
+    std.json.push_str(mut b, d.root)
+    b.push_str(",\"apply\":")
+    b.push_str(if apply { "true" } else { "false" })
+    b.push_str(",\"scan_ms\":")
+    b.push_u64(scan_ms)
+    b.push_str(",\"partial\":")
+    b.push_str(if partial { "true" } else { "false" })
+    b.push_str(",\"unreadable_count\":")
+    b.push_u64(d.denied)
+    b.push_str(",\"skipped_count\":")
+    b.push_u64(d.skipped)
+    b.push_str(",\"selected_count\":")
+    b.push_u64(rows.len())
+    b.push_str(",\"moved_count\":")
+    b.push_u64(moved_count)
+    b.push_str(",\"would_move_count\":")
+    b.push_u64(would_move_count)
+    b.push_str(",\"refused_count\":")
+    b.push_u64(refused_count)
+    b.push_str(",\"failed_count\":")
+    b.push_u64(failed_count)
+    b.push_str(",\"moved_bytes\":")
+    b.push_u64(moved_bytes)
+    b.push_str(",\"would_move_bytes\":")
+    b.push_u64(would_move_bytes)
+    b.push_str(",\"items\":[")
+    for i in 0..rows.len() {
+        if i > 0 { b.push_byte(',') }
+        let r = rows[i]
+        b.push_str("{\"path\":")
+        std.json.push_str(mut b, r.path)
+        b.push_str(",\"path_valid_utf8\":")
+        b.push_str(if r.path_valid_utf8 { "true" } else { "false" })
+        if !r.path_valid_utf8 {
+            b.push_str(",\"path_bytes_hex\":")
+            std.json.push_str(mut b, r.path_bytes_hex)
+        }
+        b.push_str(",\"kind\":")
+        std.json.push_str(mut b, r.kind)
+        b.push_str(",\"bytes\":")
+        b.push_u64(r.bytes)
+        b.push_str(",\"age_days\":")
+        b.push_u64(r.age_days)
+        b.push_str(",\"status\":")
+        std.json.push_str(mut b, r.status)
+        b.push_str(",\"reason\":")
+        push_json_opt_str(mut b, r.reason)
+        b.push_str(",\"detail\":")
+        push_json_opt_str(mut b, r.detail)
+        b.push_byte('}')
+    }
+    b.push_str("]}\n")
+    try { b.to_str()? } catch { Malformed { .. } => "{}\n" }
+}
+
+priv fn format_list_table(d: Disk, scan_ms: u64, partial: bool, rows: [CandidateRow]) -> str {
+    let movable: u64 = 0
+    let movable_bytes: u64 = 0
+    for r in rows { if r.can_move { movable += 1; movable_bytes += r.bytes } }
+    let out = "STATUS\tKIND\tSIZE\tAGE\tPATH\n"
+    for r in rows {
+        let status = if r.can_move { "move" } else { "refused:${r.reason}" }
+        out.push("$status\t${r.kind.id()}\t${size_text(r.bytes)}\t${r.age_days}d\t${r.path}")
+        if !r.path_valid_utf8 { out.push(" [invalid-utf8:${r.path_bytes_hex}]") }
+        out.push("\n")
+    }
+    let state = if partial { "partial" } else { "complete" }
+    out.push("${rows.len()} candidates ($movable movable, ${size_text(movable_bytes)}) · $state scan in $scan_ms ms (${d.denied} unreadable, ${d.skipped} skipped)\n")
+    out
+}
+
+priv fn format_clean_table(d: Disk, scan_ms: u64, partial: bool, apply: bool, rows: [CleanRow]) -> str {
+    let moved: u64 = 0
+    let would: u64 = 0
+    let refused: u64 = 0
+    let failed: u64 = 0
+    let bytes: u64 = 0
+    let out = "STATUS\tKIND\tSIZE\tPATH\n"
+    for r in rows {
+        match r.status {
+            "moved" => { moved += 1; bytes += r.bytes }
+            "would_move" => { would += 1; bytes += r.bytes }
+            "refused" => refused += 1
+            "failed" => failed += 1
+            _ => {}
+        }
+        out.push("${r.status}\t${r.kind}\t${size_text(r.bytes)}\t${r.path}")
+        if !r.reason.is_empty() { out.push(" (${r.reason})") }
+        out.push("\n")
+    }
+    let state = if partial { "partial" } else { "complete" }
+    if apply {
+        out.push("$moved moved to Trash (${size_text(bytes)}), $refused refused, $failed failed · $state scan in $scan_ms ms. Empty the Trash to free the space.\n")
+    } else {
+        out.push("dry run: $would would move (${size_text(bytes)}), $refused refused · $state scan in $scan_ms ms. Pass --apply to move to Trash.\n")
+    }
+    out
+}
