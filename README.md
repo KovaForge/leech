@@ -178,6 +178,24 @@ blood lint
 
 Run `./leech "$HOME" --time` to print scan statistics without opening a window. The optional `--render` mode writes raw BGRA frames to standard output. Use sample folders for recordings because paths and file names are visible.
 
+## Command-line access for scripts and agents
+
+Leech can list cleanup candidates and move eligible ones to the Trash without opening a window, GPU session or display. Pass `./list` or `./clean` to open a folder with one of those names in the explorer.
+
+```sh
+leech list /path/to/dir --json
+leech list /path/to/dir --kind node --kind rust --min-size 100MB --older-than 30d
+leech clean /path/to/dir --kind node --min-size 100MB --older-than 30d
+leech clean /path/to/dir --apply --json -- /path/to/dir/app/node_modules
+```
+
+- `leech list [path]` prints a table by default, or versioned JSON (`schema_version: 1`) with `--json`. Each entry includes the absolute path, `path_valid_utf8` (plus `path_bytes_hex` when the OS path is not valid UTF-8), stable kind id, bytes, modification time, age in days, remedy, `can_move`, and the refusal reason when blocked (such as `managed_by_package_tool`, `contains_git_checkout`, `contains_managed_data`, `incomplete`, `git_worktree`, `trash`, `home_or_standard_folder` or `invalid_utf8_path`). Top-level `partial`, `unreadable_count` and `skipped_count` show whether the scan was incomplete.
+- Filter flags: `--kind <id>` (repeatable: `node`, `rust`, `web`, `python`, `go`, `java`, `flutter`, `cpp`, `terraform`, `packages`, `xcode`, `models`, `caches`, `trash`, `worktree`), `--min-size <size>` (bytes or `KB`/`KiB`/`MB`/`MiB`/`GB`/`GiB`/`TB`/`TiB`), and `--older-than <age>` (days if bare, or `s`, `h`, `d`, `w`).
+- `leech clean [path]` is a dry run by default and reports `would_move`, `moved`, `refused` or `failed` per item. Pass `--apply` to move eligible items to the Trash. Exact targets can be passed with repeatable `--path <target>` or after `--`. Clean uses the same `Disk.can_trash` rule and last-second re-checks as the window; it never deletes permanently and never empties the Trash.
+- Results go to stdout and warnings or errors go to stderr.
+- `--help` (`-h`) and `--version` (`-V`) print help or the version and exit `0`.
+- Exit codes: `0` success (complete scan, no refusals or failures), `1` partial scan or refused/failed item, `2` usage error.
+
 [MIT license](LICENSE)
 
 ## Homebrew release

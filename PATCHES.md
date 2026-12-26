@@ -14,6 +14,7 @@ Pull upstream before work. Keep one commit per change, so each can be dropped wh
 | 2 | `mounts.blood`, `scan.blood`, `disk.blood` | A scan of `/` includes subvolumes such as `/home` once and stays off snapshots and other drives. | Not offered yet |
 | 3 | `drives.blood`, `desktop.blood`, `app.blood`, `look.blood` | Physical drive switcher with number keys, and the live free space meter. | Not offered yet |
 | 4 | `bulk.blood`, `app.blood`, `look.blood`, `main.blood` | Mark any folder or file on Linux. Move eligible personal items to the Trash. | Not offered yet |
+| 5 | `cli.blood`, `cli_tests.blood`, `bloat.blood`, `disk.blood`, `main.blood` | Headless CLI agent access (`list`, `clean`, `--json`, filters, `--help`, `--version`, exit codes) reusing the window's Trash rules and last-second re-checks. | Not offered yet |
 
 ## Blood pin
 
