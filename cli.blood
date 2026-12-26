@@ -440,6 +440,9 @@ priv fn candidate_eligibility(d: Disk, it: Item, path: str, valid_utf8: bool) ->
     if std.os.target_os() == 2 {
         return (false, "unsupported_platform", "Use File Explorer to review this folder.")
     }
+    if std.os.linux() && container_storage_path(path) {
+        return (false, CONTAINER_STORAGE_REASON, CONTAINER_STORAGE_DETAIL)
+    }
     if it.inspect_only {
         return (false, "managed_by_package_tool", "Managed by a package tool; remove with the owning tool")
     }
@@ -500,6 +503,9 @@ priv fn diagnose_non_candidate(d: Disk, node: u32, path: str) -> (str, str, str)
         return ("unknown", "invalid_utf8_path", "Path contains invalid UTF-8 bytes and cannot be moved safely")
     }
     let n = d.nodes[node.to_u64()]
+    if std.os.linux() && container_storage_path(path) {
+        return ("unknown", CONTAINER_STORAGE_REASON, CONTAINER_STORAGE_DETAIL)
+    }
     if (n.marks & GIT) != 0 {
         return ("git_checkout", "git_checkout", "Git checkout; not a cleanup candidate")
     }
@@ -587,6 +593,17 @@ priv fn run_cli_clean(root: str, home: str, json: bool, apply: bool, filters: Cl
         for target_in in targets {
             let raw_target = resolve_target_parent(target_in)
             if !seen.insert(raw_target.clone()) { continue }
+            if std.os.linux() && is_container_storage(target_in) {
+                had_issue = true
+                let bytes = if d.find_node_by_path(raw_target) is .Some(n) { d.bytes(n) } else { 0 }
+                let valid = if d.find_node_by_path(raw_target) is .Some(n) { d.path_utf8_valid(n) } else { true }
+                results.push(CleanRow {
+                    path: raw_target.clone(), path_valid_utf8: valid
+                    kind: "unknown", bytes, age_days: 0
+                    status: "refused", reason: CONTAINER_STORAGE_REASON, detail: CONTAINER_STORAGE_DETAIL
+                })
+                continue
+            }
             if by_path.lookup(raw_target) is .Some(idx) {
                 let row = candidates[idx]
                 if !filters.matches(row.kind, row.bytes, row.modified_unix, d.now) {
@@ -686,7 +703,7 @@ priv fn apply_candidate(mut d: Disk, row: CandidateRow, apply: bool, home: str) 
             .Refused(msg) => CleanRow {
                 path: row.path.clone(), path_valid_utf8: row.path_valid_utf8, path_bytes_hex: row.path_bytes_hex.clone()
                 kind: row.kind.id(), bytes: row.bytes, age_days: row.age_days
-                status: "refused", reason: "recheck_failed", detail: msg
+                status: "refused", reason: if msg == CONTAINER_STORAGE_DETAIL { CONTAINER_STORAGE_REASON } else { "recheck_failed" }, detail: msg
             }
             .Failed(msg) => CleanRow {
                 path: row.path.clone(), path_valid_utf8: row.path_valid_utf8, path_bytes_hex: row.path_bytes_hex.clone()

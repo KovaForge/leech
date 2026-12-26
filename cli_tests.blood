@@ -276,3 +276,20 @@ test "CLI target mode, filters, symlink parent resolution, and final link preser
         assert !f_age.matches(.Node, 4096, 1_900, 2_000)
     }
 }
+
+test "CLI eligibility and diagnostics refuse container storage with dedicated reason" {
+    let p = "/home/user/.local/share/containers/storage/overlay/abc/diff/root/.nuget/packages"
+    let d = Disk.new(p, 1_700_000_000)
+    let it = Item { node: 0, kind: .Packages, touched: 1_700_000_000 }
+    let (can_move, reason, detail) = candidate_eligibility(d, it, p, true)
+    assert !can_move && reason == CONTAINER_STORAGE_REASON && detail == CONTAINER_STORAGE_DETAIL
+    let (_, d_reason, d_detail) = diagnose_non_candidate(d, 0, p)
+    assert d_reason == CONTAINER_STORAGE_REASON && d_detail == CONTAINER_STORAGE_DETAIL
+    let json = format_list_json(d, 0, false, [CandidateRow {
+        node: 0, path: p.clone(), path_valid_utf8: true, kind: .Packages
+        bytes: 4096, modified_unix: 1_700_000_000, age_days: 0
+        remedy: Kind.Packages.remedy(), can_move: false, reason, detail
+    }])
+    assert json.contains("\"movable_bytes\":0")
+    assert json.contains("\"reason\":\"inside_container_storage\"")
+}

@@ -114,12 +114,93 @@ priv const CLEANUP_MANAGED: u8 = 1
 priv const CLEANUP_PROTECTED: u8 = 2
 priv const CLEANUP_NESTED: u8 = 3
 
+priv const CONTAINER_STORAGE_REASON: str = "inside_container_storage"
+priv const CONTAINER_STORAGE_DETAIL: str = "Inside container image storage; clean with podman, buildah, docker, or containerd"
+
 priv fn path_suffix(path: [u8], suffix: str) -> bool {
     path.len >= suffix.len() && same(path[path.len - suffix.len()..path.len], suffix)
 }
 
+priv fn path_has_prefix(path: [u8], prefix: str) -> bool {
+    if path.len < prefix.len() { return false }
+    if !same(path[0..prefix.len()], prefix) { return false }
+    path.len == prefix.len() || path[prefix.len()] == '/'
+}
+
+priv fn path_has_root(path: [u8], segment: str) -> bool {
+    let n = segment.len()
+    if path.len < n { return false }
+    let i: u64 = 0
+    while i + n <= path.len {
+        if same(path[i..i + n], segment) && (i + n == path.len || path[i + n] == '/') {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// True when `path` is inside a standard Podman/Buildah, Docker, or containerd storage root.
+priv fn container_storage_path(path: [u8]) -> bool {
+    if path_has_prefix(path, "/var/lib/containers") ||
+        path_has_prefix(path, "/var/lib/docker") ||
+        path_has_prefix(path, "/var/lib/containerd") {
+        return true
+    }
+    path_has_root(path, "/.local/share/containers/storage") ||
+        path_has_root(path, "/.local/share/docker")
+}
+
+priv fn dir_is_real_dir(path: str) -> bool needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    std.os.lstat_code(path, mut st) == 0 && (std.sys.stat_mode(st) & 0xF000) == 0x4000
+}
+
+priv fn has_overlay_siblings(base: str) -> bool needs { std.os.Libc } {
+    dir_is_real_dir("$base/overlay-images") || dir_is_real_dir("$base/overlay-layers")
+}
+
+priv fn has_overlay_at(s: str, i: u64) -> bool {
+    let pat = "/overlay"
+    if i + pat.len() > s.len() { return false }
+    for k in 0..pat.len() { if s.byte(i + k) != pat.byte(k) { return false } }
+    i + pat.len() == s.len() || s.byte(i + pat.len()) == 47
+}
+
+/// True when `path` lies inside a custom overlay container storage root (`overlay` beside `overlay-images` or `overlay-layers`).
+priv fn container_storage_layout(path: str) -> bool needs { std.os.Libc } {
+    if !std.os.linux() || !path.starts_with("/") { return false }
+    let clean = std.path.normalize(path)
+    let i: u64 = 0
+    while i + 8 <= clean.len() {
+        if has_overlay_at(clean, i) {
+            let base = if i == 0 { "" } else { clean[0..i].clone() }
+            if has_overlay_siblings(base) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Checks standard container paths, custom overlay layouts, symlinked parents, and final symlink targets.
+fn is_container_storage(path: str) -> bool needs { std.os.Libc } {
+    if !std.os.linux() { return false }
+    if container_storage_path(path) || container_storage_layout(path) { return true }
+    let parent_real = resolve_target_parent(path)
+    if parent_real != path && (container_storage_path(parent_real) || container_storage_layout(parent_real)) {
+        return true
+    }
+    if canonical_linux_path(path, true) is .Some(real) {
+        if real != path && (container_storage_path(real) || container_storage_layout(real)) {
+            return true
+        }
+    }
+    false
+}
+
 /// Match a complete directory path, not a name like 'store' in an unrelated project.
 priv fn linux_cleanup(path: [u8], extra: Vec<str>) -> u8 {
+    if container_storage_path(path) { return CLEANUP_PROTECTED }
     if path_suffix(path, "/.cargo/registry") || path_suffix(path, "/.cargo/git") ||
         path_suffix(path, "/.local/share/flatpak") || path_suffix(path, "/.cache/flatpak") {
         return CLEANUP_MANAGED
