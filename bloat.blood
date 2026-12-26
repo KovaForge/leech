@@ -20,6 +20,24 @@ pub fn Kind.label(k: Kind) -> str {
     }
 }
 
+/// Stable lowercase identifier for CLI flags and JSON output.
+pub fn Kind.id(k: Kind) -> str {
+    match k {
+        .Node => "node", .Rust => "rust", .Web => "web", .Python => "python"
+        .Go => "go", .Java => "java", .Flutter => "flutter", .Cpp => "cpp"
+        .Terraform => "terraform", .Packages => "packages", .Xcode => "xcode", .Models => "models"
+        .Caches => "caches", .Trash => "trash", .Tree => "worktree"
+    }
+}
+
+/// Parses a stable kind identifier from `--kind`.
+pub fn kind_from_id(id: str) -> Option<Kind> {
+    for k in KINDS {
+        if k.id() == id { return .Some(k) }
+    }
+    .None
+}
+
 /// What brings the folder back, as the end of a sentence.
 pub fn Kind.remedy(k: Kind) -> str {
     match k {
