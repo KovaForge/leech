@@ -49,6 +49,8 @@ priv const MANAGED_DATA: u8 = 5
 pub struct Disk {
     /// The folder that was read and the path to show for it.
     root: str
+    /// The user's home folder, or nothing when unknown.
+    home: str = ""
     nodes: Vec<Node>
     names: std.bytes.Bytes
     /// Largest first once the disk is complete.
@@ -140,7 +142,7 @@ priv fn Disk.add_folder(mut d: Disk, b: Batch, l: Listed) -> bool {
     if l.cache_tag && role == BLOAT && d.items[d.items.len() - 1].kind == .Caches { let _ = d.cache_tags.insert(l.id) }
     d.nodes[i].files = l.files
     d.nodes[i].protected = d.nodes[i].protected || l.protected || role != PROJECT || (d.nodes[i].marks & GIT) != 0
-    if std.os.target_os() == 1 && i != 0 && !d.nodes[i].protected && l.identity.ino != 0 {
+    if std.os.target_os() != 2 && i != 0 && !d.nodes[i].protected && l.identity.ino != 0 {
         d.folder_ids.insert(l.id, l.identity)
     }
     let inside = role == BLOAT || role == INSIDE
@@ -177,9 +179,9 @@ priv fn Disk.judge(mut d: Disk, node: u32, identity: EntryId) {
     let p = d.nodes[i].parent
     let project = d.nodes[p.to_u64()].role == PROJECT
     let name = d.name(node)
-    if std.os.target_os() == 1 && project && protected_folder(std.text.ascii_lower_str(name)) { d.nodes[i].protected = true }
+    if std.os.target_os() != 2 && project && protected_folder(std.text.ascii_lower_str(name)) { d.nodes[i].protected = true }
     let grand = if p == 0 { "" } else { d.name(d.nodes[p.to_u64()].parent) }
-    if classify(name, d.name(p), grand, d.nodes[i].marks, d.nodes[p.to_u64()].marks, project) is .Some(kind) {
+    if classify(name, d.name(p), grand, d.nodes[i].marks, d.nodes[p.to_u64()].marks, project) is .Some(kind) && !home_folder(d.path(node), d.home) {
         d.nodes[i].role = BLOAT
         d.owner.insert(node, d.items.len().to_u32())
         d.items.push(Item { node, kind, identity })

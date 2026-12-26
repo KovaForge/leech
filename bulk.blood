@@ -13,7 +13,7 @@ struct Bulk {
 fn Disk.trash_job(d: Disk, node: u32) -> Job {
     let n = d.nodes[node.to_u64()]
     let (identity, target) = if d.item_at(node) is .Some(ix) { (d.items[ix].identity, TrashTarget.Cache) }
-        else if n.dir { (d.folder_ids.get(node) ?? EntryId {}, TrashTarget.Folder { bytes: n.bytes, files: n.files }) }
+        else if n.dir { (d.folder_ids.get(node) ?? EntryId {}, TrashTarget.Folder { bytes: n.bytes, files: n.files, since: d.now }) }
         else { (d.file_ids.get(node) ?? EntryId {}, TrashTarget.File) }
     .Trash { node, path: d.path(node), identity, target }
 }
@@ -32,6 +32,24 @@ fn protected_folder(name: str) -> bool {
         name.ends_with(".photoslibrary") || name.ends_with(".bundle") || name.ends_with(".framework")
 }
 
+/// The folders that a desktop puts in every home folder. `relative` is lowercase and starts with `/`.
+priv fn standard_folder(relative: str) -> bool {
+    match relative {
+        "/downloads" | "/desktop" | "/documents" | "/movies" | "/music" | "/pictures" | "/public" | "/sites" => true
+        "/videos" | "/templates" => std.os.linux()
+        _ => false
+    }
+}
+
+/// The home folder, what holds it, and the standard folders in it never move as a whole. A stray
+/// `CMakeCache.txt` in Downloads would else make all of it a cache.
+fn home_folder(path: str, home: str) -> bool {
+    if home == "/" || !home.starts_with("/") { return false }
+    let data = "/System/Volumes/Data"
+    let at = if path.starts_with("$data/") { path[data.len()..path.len()].clone() } else { path.clone() }
+    path_inside(home, at) || at.starts_with("$home/") && standard_folder(std.text.ascii_lower_str(at[home.len()..at.len()].clone()))
+}
+
 /// Manual cleanup never makes a folder a suggested cleanup candidate.
 fn personal_name(path: str, home: str) -> bool {
     if home == "/" || !home.starts_with("/") || !path.starts_with("$home/") { return false }
@@ -41,16 +59,16 @@ fn personal_name(path: str, home: str) -> bool {
     for name in relative.split("/") {
         if protected_folder(name) { return false }
     }
-    match relative {
-        "/downloads" | "/desktop" | "/documents" | "/movies" | "/music" | "/pictures" | "/public" | "/sites" => false
-        _ => true
-    }
+    !standard_folder(relative)
 }
 
 fn App.can_select_item(a: App, node: u32) -> bool {
-    if std.os.target_os() != 1 || a.filters.trees || a.matches_only || a.reading || a.busy { return false }
+    if std.os.target_os() == 2 || a.filters.trees || a.matches_only || a.reading || a.busy { return false }
     let d: view Disk = a.disk
-    if node == 0 || node == a.focus || d.bytes(node) == 0 || !d.under(node, a.focus) { return false }
+    if node == 0 || d.bytes(node) == 0 { return false }
+    // A mark made in another folder stays valid. The review lists its full path.
+    let marked = std.os.linux() && a.bulk.manual && a.bulk.nodes.contains(node)
+    if !marked && (node == a.focus || !d.under(node, a.focus)) { return false }
     if d.is_dir(node) {
         let n = d.nodes[node.to_u64()]
         if n.incomplete || n.protected || d.folder_ids.get_view(node).is_none() { return false }
@@ -67,6 +85,34 @@ fn App.can_select_item(a: App, node: u32) -> bool {
         at = folder.parent
     }
     true
+}
+
+/// On Linux any folder or large file can be marked, to see what would be free without it. Only
+/// what passes `can_select_item` or `Disk.can_trash` can also move to the Trash.
+fn App.can_mark(a: App, node: u32) -> bool {
+    std.os.linux() && !a.filters.trees && !a.reading && !a.busy && !a.bulk.review && node != 0 && node.to_u64() < a.disk.nodes.len() && a.disk.bytes(node) > 0
+}
+
+/// What the Space key acts on: the selected tile, else the one under the pointer.
+fn App.marked_target(a: App) -> Option<u32> {
+    if a.picked is .Some(node) { return .Some(node) }
+    if a.flow.open { return a.hover }
+    let .Some(at) = a.mouse else { return .None }
+    let .Some(i) = a.target(at.0, at.1) else { return .None }
+    .Some(a.cells[i].node)
+}
+
+fn App.mark(mut a: App, node: u32) {
+    if !a.can_mark(node) { return }
+    for other in a.bulk.nodes {
+        if node != other && (a.disk.under(node, other) || a.disk.under(other, node)) {
+            a.note = "Mark the folder or its contents, not both."
+            return
+        }
+    }
+    a.picked = .None
+    a.bulk.manual = true
+    a.toggle_selection(node)
 }
 
 fn App.selecting_items(a: App) -> bool { a.bulk.manual && !a.bulk.nodes.is_empty() }
@@ -102,11 +148,17 @@ fn App.can_review(a: App) -> bool {
 }
 
 fn App.review_selection(mut a: App) {
-    if !a.can_review() { return }
-    if a.picked is .Some(n) {
-        a.bulk = Bulk { manual: true, nodes: [n] }
-        a.picked = .None
+    if !a.can_review() {
+        // Delete must not look dead when some marks can only show a size.
+        let kept: u64 = 0
+        for n in a.bulk.nodes { if !a.can_select_item(n) && !a.disk.can_trash(n) { kept += 1 } }
+        if std.os.linux() && a.selecting_items() && !a.busy && !a.reading && kept > 0 {
+            a.note = "Nothing moved. $kept of ${a.bulk.nodes.len()} marks ${if kept == 1 { "is" } else { "are" }} a preview only. Click a row to remove it."
+        }
+        return
     }
+    if a.picked is .Some(n) && a.bulk.nodes.is_empty() { a.bulk = Bulk { manual: true, nodes: [n] } }
+    a.picked = .None
     a.armed = false
     a.bulk.review = true
 }

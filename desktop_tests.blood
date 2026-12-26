@@ -133,3 +133,288 @@ test "Windows picker preserves the current map until a valid selection is ready"
     a.disk.merge(one(0, 1, 0))
     assert path_text(a, 1) == a.disk.path(1)
 }
+
+priv const HOST_MOUNTS: str = r"1 0 0:30 /@ / rw shared:1 - btrfs /dev/mapper/root rw
+2 1 0:30 /@home /home rw - btrfs /dev/mapper/root rw
+3 1 0:30 /@log /var/log rw - btrfs /dev/mapper/root rw
+4 1 0:30 /@/.snapshots/7/snapshot /mnt/old rw - btrfs /dev/mapper/root rw
+5 1 0:30 /@home/me/src /srv/src rw - btrfs /dev/mapper/root rw
+6 1 259:1 / /boot rw - vfat /dev/nvme0n1p1 rw
+7 1 0:50 / /mnt/data rw - btrfs /dev/mapper/data rw
+8 2 0:50 /work /home/me/Work rw - btrfs /dev/mapper/data rw
+9 1 0:60 / /mnt/nas rw - autofs systemd-1 rw
+10 9 0:61 / /mnt/nas/share rw - cifs //nas/share rw
+11 1 0:4 / /proc rw - proc proc rw
+"
+
+test "a scan follows the subvolumes of its own filesystem once and stays off other drives" {
+    let table = mount_table(HOST_MOUNTS)
+    let follow = follow_mounts(table, "/")
+    follow.sort_by { a, b => a.cmp(b) }
+    // Not the snapshot, the bind mount of a folder in /home, the other drive or the automount.
+    assert follow.len() == 2 && follow[0] == "/home" && follow[1] == "/var/log"
+    assert follow_mounts(table, "/home").is_empty()
+    assert follow_mounts(table, "/home/me").is_empty()
+    assert follow_mounts(table, "/mnt/data").is_empty()
+    // A mount that holds the folder being scanned would count that folder twice.
+    let nested = "1 0 0:9 /@ / rw - btrfs /dev/sda rw\n2 1 0:9 / /mnt/top rw - btrfs /dev/sda rw\n"
+    assert follow_mounts(mount_table(nested), "/").is_empty()
+    // A subvolume mounted at its own place in the tree is still scanned.
+    let itself = "1 0 0:9 / / rw - btrfs /dev/sda rw\n2 1 0:9 /home /home rw - btrfs /dev/sda rw\n"
+    let same = follow_mounts(mount_table(itself), "/")
+    assert same.len() == 1 && same[0] == "/home"
+}
+
+priv fn filesystem(id: u64, path: str, drive: str, total: u64) -> Filesystem {
+    Filesystem { drive: drive.clone(), mount: Mount { id, path: path.clone(), title: drive.clone(), space: Space { total, free: 1 } } }
+}
+
+test "the drive list has one entry per filesystem and groups partitions below their drive" {
+    let local = local_mounts(mount_table(HOST_MOUNTS))
+    assert local.len() == 2
+    for m in local { assert m.path == "/" || m.path == "/mnt/data" }
+    let rows = group_drives([filesystem(1, "/mnt/b", "sdb", 90), filesystem(2, "/data", "sda", 500), filesystem(3, "/", "sda", 100), filesystem(4, "/mnt/a", "sdb", 900)])
+    assert rows.len() == 4
+    assert rows[0].path == "/" && !rows[0].child && rows[1].path == "/data" && rows[1].child
+    assert rows[2].path == "/mnt/a" && !rows[2].child && rows[3].path == "/mnt/b" && rows[3].child
+    assert drive_row(rows, 0) == Option.Some(0u64) && drive_row(rows, 1) == Option.Some(2u64) && drive_row(rows, 2).is_none()
+}
+
+test "number keys switch drives during a scan and v opens the list, but typing in the search stays typing" {
+    if !std.os.linux() { return }
+    let a = App { place: "/", disk: Disk.new("/", 0), busy: true, reading: true }
+    a.resize(1440.0, 900.0)
+    let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let rows: Vec<Mount> = [Mount { id: 1, path: "/", title: "One" }, Mount { id: 2, path: "/data", child: true }, Mount { id: 3, path: "/mnt/b", title: "Two" }]
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Char { ch: '2' } }, draw, test_action)
+    assert a.jobs.len() == 1 && a.jobs[0] is .ListVolumes && a.navigating
+    a.jobs.clear()
+    a.take(.Volumes(rows.clone()))
+    assert a.jobs.len() == 1 && a.jobs[0] is .Navigate { path: "/mnt/b", mount: .Some(3) }
+    a.jobs.clear()
+    // Marks and a running scan belong to the last drive.
+    a.bulk = Bulk { manual: true, nodes: [0] }
+    a.drained = 50
+    a.take(.Navigated(.Ready { path: "/mnt/b", space: Space { total: 100, free: 40 }, whole: true, now: 1 }))
+    assert a.disk.root == "/mnt/b" && a.bulk.nodes.is_empty() && a.drained == 0 && a.reading && a.jobs[0] is .Scan
+    a.jobs.clear()
+    a.act(.Drive(2))
+    a.take(.Volumes(rows.clone()))
+    assert a.nav_note == "There is no drive 3." && a.volumes.is_none()
+    a.act(.DismissNavigation)
+    a.jobs.clear()
+    scene.invalidate()
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Char { ch: 'v' } }, draw, test_action)
+    assert a.jobs.len() == 1 && a.jobs[0] is .ListVolumes
+    a.take(.Volumes(rows))
+    assert a.volumes.is_some()
+    a.act(.Volumes)
+    assert a.volumes.is_none()
+    // With the search field focused, the same keys are text.
+    a.jobs.clear()
+    a.act(.DismissNavigation)
+    a.reading = false
+    a.busy = false
+    scene.invalidate()
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x: 90.0, y: 62.0 }, draw, test_action)
+    scene.input_with(mut a, .Up { x: 90.0, y: 62.0 }, draw, test_action)
+    for key in [ui.KeyIn.Char { ch: 'v' }, ui.KeyIn.Char { ch: '1' }, ui.KeyIn.Space] {
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        scene.input_with(mut a, .Key { key }, draw, test_action)
+    }
+    assert a.filters.query == "v1 " && a.jobs.is_empty() && !a.navigating && a.bulk.nodes.is_empty()
+}
+
+test "free space is read again and counts what waits in the Trash once" {
+    if !std.os.linux() { return }
+    let a = App { place: "/", disk: Disk.new("/", 0), whole: true, space: Space { total: 1000, free: 100 } }
+    a.disk.nodes[0].bytes = 900
+    a.disk.nodes[0].bloat = 300
+    assert a.free_after() == 400
+    // Compressed files give back less than their size.
+    a.disk.nodes[0].bytes = 1800
+    assert a.free_after() == 250
+    a.disk.nodes[0].bytes = 900
+    let _ = a.advance(1.0)
+    assert a.jobs.is_empty()
+    let _ = a.advance(5.0)
+    let _ = a.advance(6.0)
+    assert a.jobs.len() == 1 && a.jobs[0] is .ReadSpace { path: "/" }
+    a.take(.Space { path: "/other", space: Space { total: 5, free: 5 } })
+    assert a.space.total == 1000 && a.space_asked
+    a.take(.Space { path: "/", space: Space { total: 1000, free: 120 } })
+    assert a.space.free == 120 && !a.space_asked
+    // 300 moved to the Trash: nothing is free yet, but it will be.
+    a.free_before = 120
+    a.drained = 300
+    a.disk.nodes[0].bloat = 0
+    assert a.free_after() == 420
+    a.space.free = 420
+    assert a.free_after() == 420
+}
+
+test "Space marks any folder, keeps marks while browsing and moves only what is safe" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leechmark")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        for name in ["Photos/a", "Photos/deep/b", ".config/app/c"] { put("$home/$name")? }
+        let a = App { place: "~", home: home.clone(), disk: read_disk(home), whole: true, space: Space { total: 100_000_000_000, free: 1000 } }
+        a.resize(1440.0, 900.0)
+        let (photos, hidden, deep) = (NONE, NONE, NONE)
+        for i in 1..a.disk.nodes.len() {
+            let n = i.to_u32()
+            let path = a.disk.below(n)
+            if path == "/Photos" { photos = n } else if path == "/.config" { hidden = n } else if path == "/Photos/deep" { deep = n }
+        }
+        assert photos != NONE && hidden != NONE && deep != NONE
+        let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+        let sh = ui.Window.headless(.Dark)
+        a.picked = .Some(photos)
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        scene.input_with(mut a, .Key { key: .Space }, draw, test_action)
+        assert a.bulk.nodes.len() == 1 && a.bulk.nodes[0] == photos && a.picked.is_none()
+        assert a.free_after() == 1000 + a.disk.bytes(photos)
+        // Marks stay in other folders, and a folder and its contents never count twice.
+        a.act(.Go(photos))
+        assert a.focus == photos && a.bulk.nodes.len() == 1 && a.can_review()
+        a.picked = .Some(deep)
+        a.act(.Mark)
+        assert a.bulk.nodes.len() == 1 && a.note != ""
+        a.act(.Go(0))
+        a.picked = .Some(hidden)
+        a.act(.Mark)
+        assert a.bulk.nodes.len() == 2 && a.bulk_size() == a.disk.bytes(photos) + a.disk.bytes(hidden)
+        // Hidden folders hold settings, so they are a preview only.
+        assert !a.can_review()
+        a.act(.ReviewBulk)
+        assert a.note.starts_with("Nothing moved. 1 of 2 marks is a preview only.")
+        a.act(.MoveBulk)
+        assert a.jobs.is_empty() && !a.bulk.review
+        a.act(.ToggleItem(hidden))
+        a.act(.ReviewBulk)
+        assert a.bulk.review
+        a.act(.Mark)
+        a.act(.MoveBulk)
+        assert a.jobs.len() == 1 && a.jobs[0] is .Trash { target: .Folder { .. }, .. }
+        // A search starts over.
+        a.take(.Trashed { node: photos, problem: "" })
+        a.picked = .Some(hidden)
+        a.act(.Mark)
+        assert a.bulk.nodes.len() == 1
+        a.act(.Search("x"))
+        assert a.bulk.nodes.is_empty()
+    }
+}
+
+priv fn read_home(home: str) -> Disk needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock } {
+    let d = Disk.new(home, seconds_now())
+    d.home = home.clone()
+    d.nodes[0].role = PROJECT // The test folder is in a hidden folder, which normally holds no projects.
+    let scan = Scan.new()
+    defer (move scan).close()
+    scope {
+        let reader = fork { scan.run(home) }
+        while scan.next() is .Some(b) { d.merge(move b) }
+        reader.join_ok()
+    }
+    d.finish()
+    d
+}
+
+priv fn node_at(d: Disk, below: str) -> u32 {
+    for i in 1..d.nodes.len() { if d.below(i.to_u32()) == below { return i.to_u32() } }
+    NONE
+}
+
+priv fn identity_of(path: str) -> EntryId needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    let _ = std.os.lstat_code(path, mut st)
+    let time = std.sys.stat_mtime(st)
+    EntryId { device: std.sys.stat_dev(st), ino: std.sys.stat_ino(st), seconds: time.sec.to_u32(), nanos: time.nsec.to_u32() }
+}
+
+test "a standard home folder is never a cache, but caches inside it are" {
+    if !std.os.linux() { return }
+    assert home_folder("/home/me", "/home/me") && home_folder("/home", "/home/me") && home_folder("/", "/home/me")
+    assert home_folder("/home/me/Downloads", "/home/me") && home_folder("/home/me/Videos", "/home/me")
+    assert !home_folder("/home/me/Downloads/build", "/home/me") && !home_folder("/home/men", "/home/me") && !home_folder("/x/Downloads", "/home/me")
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leechhome")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        for name in ["Downloads/CMakeCache.txt", "Downloads/taxes", "Downloads/app/CMakeCache.txt", "other/CMakeCache.txt"] { put("$home/$name")? }
+        let d = read_home(home)
+        let (downloads, app, other) = (node_at(d, "/Downloads"), node_at(d, "/Downloads/app"), node_at(d, "/other"))
+        assert d.item_at(downloads).is_none() && !d.can_trash(downloads)
+        assert d.can_trash(app) && d.can_trash(other)
+    }
+}
+
+test "the last check before Trash sees changes deep inside a folder" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leechdeep")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        for name in ["Good/inner/file", "Good/other", "cache/deep/file"] { put("$home/$name")? }
+        let d = read_home(home)
+        let .Trash { path, identity, target: .Folder { bytes, files, since }, .. } = d.trash_job(node_at(d, "/Good")) else { assert false; return }
+        assert same_folder(path, identity, bytes, files) && !changed_since(path, since)
+        // Times count in whole seconds, so wait until the second of the scan is over.
+        while seconds_now() <= since { assert run_tool("true", []) == "" }
+        // The same size and the same date, but another file.
+        assert run_tool("cp", ["-p", "$path/inner/file", "$home/new"]) == ""
+        assert run_tool("mv", ["$home/new", "$path/inner/file"]) == ""
+        assert same_folder(path, identity, bytes, files) && changed_since(path, since)
+        assert changed_since("$home/missing", since)
+        // A cache may get new files, but not a checkout.
+        let cache = "$home/cache"
+        let id = identity_of(cache)
+        put("$cache/deep/more")?
+        assert same_cache(cache, id)
+        put("$cache/deep/project/.git/HEAD")?
+        assert same_entry(cache, id, false) && !same_cache(cache, id)
+        // /dev always has other filesystems mounted inside.
+        assert same_entry("/dev", identity_of("/dev"), false) && !same_cache("/dev", identity_of("/dev"))
+    }
+}
+
+test "a mount below a covered folder is out of reach, and stacked mounts show the top one" {
+    let table = mount_table("1 0 0:9 / / rw - btrfs /dev/sda rw\n2 1 0:10 / /mnt/a/b rw - ext4 /dev/sdb1 rw\n3 1 0:11 / /mnt/a rw - ext4 /dev/sdc1 rw\n4 3 0:12 / /mnt/a/c rw - ext4 /dev/sdd1 rw\n5 1 0:13 / /srv rw - autofs systemd-1 rw\n6 5 0:14 / /srv rw - ext4 /dev/sde1 rw\n7 6 0:15 / /srv/x rw - ext4 /dev/sdf1 rw\n")
+    let ids: Vec<u64> = []
+    for m in table { ids.push(m.id) }
+    ids.sort_by { a, b => a.cmp(b) }
+    assert ids == [1, 3, 4, 6, 7]
+}
+
+test "a mounted snapshot with an ordinary name does not count its files twice" {
+    let (root, home, copy) = (Uuid { low: 1 }, Uuid { low: 2 }, Uuid { low: 3 })
+    let kept = drop_snapshots([Subvolume { path: "/", id: root }, Subvolume { path: "/home", id: home }, Subvolume { path: "/mnt/rollback", id: copy, origin: home }, Subvolume { path: "/mnt/root", id: Uuid { low: 4 }, origin: root }])
+    assert kept.len() == 1 && kept[0] == "/home"
+    // A home that was restored from a snapshot is still the home.
+    assert drop_snapshots([Subvolume { path: "/", id: root }, Subvolume { path: "/home", id: copy, origin: home }]).len() == 1
+    let both = drop_snapshots([Subvolume { path: "/", id: root }, Subvolume { path: "/mnt/old-home", id: home }, Subvolume { path: "/home", id: copy, origin: home }])
+    assert both.len() == 1 && both[0] == "/home"
+    // Without Btrfs nothing is known, and nothing is dropped.
+    assert drop_snapshots([Subvolume { path: "/" }, Subvolume { path: "/a" }, Subvolume { path: "/b" }]).len() == 2
+}
+
+test "the largest partition stands for its drive, whatever the paths of other drives are" {
+    let rows = group_drives([filesystem(1, "/a", "sdb", 10), filesystem(2, "/m", "sdc", 50), filesystem(3, "/z", "sdb", 90), filesystem(4, "/", "sda", 5)])
+    assert rows.len() == 4 && rows[0].path == "/" && rows[1].path == "/m"
+    assert rows[2].path == "/z" && !rows[2].child && rows[3].path == "/a" && rows[3].child
+}
+
+test "a drive that was unplugged does not show the space of the filesystem around it" {
+    let a = App { place: "/mnt/b", disk: Disk.new("/mnt/b", 0), whole: true, space: Space { total: 1000, free: 100, volume: 7 }, space_asked: true }
+    a.take(.Space { path: "/mnt/b", space: Space { total: 5000, free: 4000, volume: 8 } })
+    assert a.space.total == 1000 && a.space.free == 100 && !a.space_asked
+    a.take(.Space { path: "/mnt/b", space: Space { total: 1000, free: 200, volume: 7 } })
+    assert a.space.free == 200
+}

@@ -1,7 +1,8 @@
 /// Linux desktop integration. All I/O runs on the desktop worker.
 namespace leech
 
-pub struct Mount { id: u64, path: str }
+/// A row of the drive menu. A child is a further filesystem on the drive above it.
+pub struct Mount { id: u64, path: str, title: str = "", space: Space = Space {}, child: bool = false }
 
 pub enum Navigation {
     Cancelled,
@@ -21,18 +22,7 @@ fn linux_mounts() -> Vec<Mount> needs { std.sys.Fs } {
 
 fn parse_mounts(info: str) -> Vec<Mount> {
     let mounts: Vec<Mount> = []
-    let seen: Set<str> = Set.new()
-    let lines = info.lines()
-    // Show only one entry for a path if a newer mount covers an older one.
-    for i in 0..lines.len() {
-        let fields = lines[lines.len() - 1 - i].split(" ")
-        if fields.len() < 10 { continue }
-        let id = std.num.parse_u64(fields[0]) ?? 0
-        if id == 0 { continue }
-        let path = mount_path(fields[4])
-        if !mount_visible(path) || !seen.insert(path.clone()) { continue }
-        mounts.push(Mount { id, path: move path })
-    }
+    for m in mount_table(info) { if mount_visible(m.path) { mounts.push(Mount { id: m.id, path: m.path.clone() }) } }
     mounts.sort_by { a, b => a.path.cmp(b.path) }
     mounts
 }
@@ -65,7 +55,7 @@ fn linux_location(path: str, expected: Option<u64>) -> Navigation needs { std.os
         if expected is .Some(id) {
             // An unplugged volume can leave a perfectly valid but unrelated directory behind.
             let fdinfo = std.sys.Fs.read_text("/proc/self/fdinfo/$fd")?
-            if mount_id(fdinfo) != id { return .Unavailable("That volume is no longer mounted. Open Volumes to refresh.") }
+            if mount_id(fdinfo) != id { return .Unavailable("That volume is no longer mounted. Open Drives to refresh.") }
         }
         let whole = resolved == "/"
         for mount in linux_mounts() { if mount.path == resolved { whole = true; break } }

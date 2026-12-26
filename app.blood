@@ -14,9 +14,12 @@ priv const EBB: f32 = 0.95
 /// While the disk is read, the map is laid out again this often, in seconds.
 priv const REFRESH: f32 = 0.16
 
-@derive(Copy) pub enum TrashTarget { Cache, File, Folder { bytes: u64, files: u32 } }
-pub enum Job { Scan, Check { node: u32, path: str, online: bool }, Trash { node: u32, path: str, identity: EntryId, target: TrashTarget }, Reveal { path: str }, OpenFolder { path: str }, Browse { path: str }, ListVolumes, Navigate { path: str, mount: Option<u64> } }
-pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, problem: str }, Volumes(Vec<Mount>), Navigated(Navigation) }
+/// How often the free space is read again, in seconds.
+priv const SPACE_EVERY: f32 = 5.0
+
+@derive(Copy) pub enum TrashTarget { Cache, File, Folder { bytes: u64, files: u32, since: u32 } }
+pub enum Job { Scan, Check { node: u32, path: str, online: bool }, Trash { node: u32, path: str, identity: EntryId, target: TrashTarget }, Reveal { path: str }, OpenFolder { path: str }, Browse { path: str }, ListVolumes, ReadSpace { path: str }, Navigate { path: str, mount: Option<u64> } }
+pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, problem: str }, Volumes(Vec<Mount>), Navigated(Navigation), Space { path: str, space: Space } }
 
 @derive(Copy, Eq) pub enum Gesture { Select, Extend, Open, Menu }
 
@@ -24,11 +27,12 @@ pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, prob
     ToggleFolder(u32), ToggleItem(u32), ClearBulk, ReviewBulk, MoveBulk, FileLocation, ReviewList, ThreeD(bool), Replay, Pause, Detail, Large, Trace(u32), Release { x: f32, y: f32 },
     Trees(bool), CheckTree(bool), Search(str), Size(u64), StirCategory { kind: Kind, x: f32 }, Category(Kind), ResetFilters, Layout(bool), Sort, Page(bool), Locate,
     Hover { x: f32, y: f32 }, Leave, Press { x: f32, y: f32, gesture: Gesture }, Go(u32), Up, Age(u64), Pick(u32), Drain, Reveal, OpenFolder, CopyPath, Rescan,
-    Browse, Home, Volumes, MountAt(u64), DismissNavigation
+    Browse, Home, Volumes, MountAt(u64), Drive(u64), Mark, DismissNavigation
 }
 
 /// The size of the whole volume and what is free on it, in bytes. Zero when unknown.
-@derive(Copy) pub struct Space { total: u64 = 0, free: u64 = 0 }
+/// `volume` names the filesystem on Linux, zero when unknown.
+@derive(Copy) pub struct Space { total: u64 = 0, free: u64 = 0, volume: u64 = 0 }
 
 /// Indexed by Kind so that a row keeps its liquid when the size order changes.
 @derive(Copy) struct Bar {
@@ -46,6 +50,8 @@ pub struct App {
     whole: bool = false
     navigating: bool = false
     volumes: Option<Vec<Mount>> = .None
+    /// The drive that a number key asked for while the list was not open.
+    wanted: Option<u64> = .None
     nav_note: str = ""
     disk: Disk
     review: bool = false
@@ -56,6 +62,8 @@ pub struct App {
     reading: bool = false
     stale: f32 = 0.0
     space: Space = Space {}
+    space_age: f32 = 0.0
+    space_asked: bool = false
     w: f32 = 0.0
     h: f32 = 0.0
     /// The folder on the map, its cells, and the cells of the folder the map is coming from.
@@ -88,6 +96,8 @@ pub struct App {
     /// The large number, on its way to the true one.
     shown: f64 = 0.0
     drained: u64 = 0
+    /// What was free before the first of them moved. Space that came back since is not still in the Trash.
+    free_before: u64 = 0
     /// Seconds until the map closes the gap of a drained vessel.
     ebb: f32 = 0.0
     /// Seconds that the scan took so far.
@@ -182,8 +192,10 @@ pub fn App.take(mut a: App, move done: Done) {
     match move done {
         .Volumes(mounts) => {
             a.navigating = false
-            if mounts.is_empty() { a.nav_note = "Could not read mounted volumes." }
-            else { a.volumes = .Some(move mounts) }
+            let wanted = std.mem.replace(mut a.wanted, .None)
+            if mounts.is_empty() { a.nav_note = "Could not read the mounted drives."; return }
+            a.volumes = .Some(move mounts)
+            if wanted is .Some(n) { a.open_drive(n) }
         }
         .Navigated(result) => {
             a.navigating = false
@@ -201,6 +213,14 @@ pub fn App.take(mut a: App, move done: Done) {
                     a.start_scan(path, now)
                 }
             }
+        }
+        .Space { path, space } => {
+            // An answer for the last drive can arrive after a switch.
+            if path != a.disk.root { return }
+            a.space_asked = false
+            // After a drive is unplugged, its folder shows the filesystem around it.
+            if a.space.volume != 0 && space.volume != a.space.volume { return }
+            if space.total > 0 { a.space = space }
         }
         .Checked { node, review } => {
             a.busy = false
@@ -220,7 +240,9 @@ pub fn App.take(mut a: App, move done: Done) {
 }
 
 fn App.after_trash(mut a: App, bytes: u64) {
-    a.drained += bytes
+    if a.drained == 0 { a.free_before = a.space.free }
+    a.drained += a.on_disk(bytes)
+    a.read_space()
     if a.flow.open { a.review = true }
     a.picked = .None
     a.refilter()
@@ -230,7 +252,8 @@ fn App.after_trash(mut a: App, bytes: u64) {
 }
 
 fn App.refilter(mut a: App) {
-    a.bulk = Bulk {}
+    // Marks are node IDs, so they stay valid in every folder of the scan.
+    if !std.os.linux() || !a.selecting_items() || a.bulk.review { a.bulk = Bulk {} }
     a.armed = false
     a.disk.measure(a.filters, a.focus)
     a.collect_results()
@@ -298,6 +321,12 @@ priv fn App.select_tile(mut a: App, node: u32, gesture: Gesture) {
     if a.disk.bytes(node) == 0 { return }
     a.armed = false
     a.note = ""
+    if gesture == .Extend && std.os.linux() {
+        // The first Ctrl-click adds to the item that is already selected.
+        if a.picked is .Some(first) { if a.bulk.nodes.is_empty() && first != node { a.mark(first) } }
+        a.mark(node)
+        return
+    }
     if gesture == .Extend && std.os.target_os() == 1 && !a.reading && !a.busy {
         if a.picked is .Some(first) {
             a.bulk = Bulk { manual: true, nodes: [first] }
@@ -307,7 +336,8 @@ priv fn App.select_tile(mut a: App, node: u32, gesture: Gesture) {
     }
     a.menu = gesture == .Menu && std.os.target_os() == 1
     if a.menu && a.selecting_items() && a.bulk.nodes.contains(node) { return }
-    a.bulk = Bulk {}
+    // On Linux, marks stay while the user looks around for more.
+    if !std.os.linux() || !a.selecting_items() { a.bulk = Bulk {} }
     if gesture == .Open && a.picked == Option.Some(node) && a.disk.is_dir(node) {
         a.picked = .None
         a.flow.overview = false
@@ -332,22 +362,25 @@ pub fn App.act(mut a: App, msg: Msg) {
     if a.bulk.pending > 0 { return }
     if a.bulk.review {
         match msg {
-            .Press { .. } | .Release { .. } | .ToggleItem(_) => return
+            .Press { .. } | .Release { .. } | .ToggleItem(_) | .Mark => return
             _ => {}
         }
     }
     match msg {
-        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation => { a.navigate(msg); return }
+        .Browse | .Home | .Volumes | .MountAt(_) | .Drive(_) | .DismissNavigation => { a.navigate(msg); return }
         .Up if a.volumes.is_some() => { a.volumes = .None; return }
         .Drain | .MoveBulk | .CheckTree(_) | .Rescan if a.navigating => return
         _ => {}
     }
     if !a.bulk.nodes.is_empty() {
+        let keep = std.os.linux() && a.selecting_items() && !a.bulk.review
         match msg {
             .Up => {
-                if a.bulk.review { a.bulk.review = false } else { a.bulk = Bulk {} }
+                if a.bulk.review { a.bulk.review = false } else if a.picked.is_some() { a.picked = .None } else { a.bulk = Bulk {} }
                 return
             }
+            .Mark => {}
+            .Go(_) | .Pick(_) | .Locate | .Reveal if keep => {}
             .OpenFolder | .CopyPath => return
             .ToggleFolder(_) if a.selecting_items() => return
             .Press { .. } | .Release { .. } | .ToggleItem(_) if a.selecting_items() => {}
@@ -358,6 +391,7 @@ pub fn App.act(mut a: App, msg: Msg) {
     match msg {
         .ToggleFolder(node) => a.toggle_folder(node)
         .ToggleItem(node) => a.toggle_item(node)
+        .Mark => { if a.marked_target() is .Some(node) { a.mark(node) } }
         .ClearBulk => { a.bulk = Bulk {} }
         .ReviewBulk => a.review_selection()
         .MoveBulk => a.move_selection()
@@ -559,7 +593,7 @@ pub fn App.act(mut a: App, msg: Msg) {
             a.jobs.push(.Reveal { path: a.disk.path(node) })
         }
         .Rescan => { if !a.busy { a.start_scan(a.disk.root.clone(), a.disk.now) } }
-        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation => {}
+        .Browse | .Home | .Volumes | .MountAt(_) | .Drive(_) | .DismissNavigation => {}
     }
 }
 
@@ -581,6 +615,13 @@ fn App.navigate(mut a: App, msg: Msg) {
             if std.os.target_os() == 2 { a.jobs.push(.Browse { path: "" }) }
             else { a.jobs.push(.ListVolumes) }
         }
+        .Drive(n) => {
+            if !std.os.linux() { return }
+            // An open list already has the answer.
+            if a.volumes.is_some() { a.open_drive(n); return }
+            a.jobs.push(.ListVolumes)
+            a.wanted = .Some(n)
+        }
         .MountAt(index) => {
             let .Some(mounts) = a.volumes else { return }
             if index >= mounts.len() { return }
@@ -593,18 +634,59 @@ fn App.navigate(mut a: App, msg: Msg) {
     a.nav_note = ""
 }
 
+/// Scans the `n`th drive of the list, counted from zero.
+priv fn App.open_drive(mut a: App, n: u64) {
+    let .Some(rows) = a.volumes else { return }
+    if drive_row(rows, n) is .Some(row) { a.navigate(.MountAt(row)); return }
+    a.volumes = .None
+    a.nav_note = "There is no drive ${n + 1}."
+}
+
+/// Asks how much is free now. A move to the Trash, other programs and an emptied Trash change it.
+fn App.read_space(mut a: App) {
+    if !std.os.linux() || a.space_asked || a.space.total == 0 { return }
+    a.space_asked = true
+    a.space_age = 0.0
+    a.jobs.push(.ReadSpace { path: a.disk.root.clone() })
+}
+
+/// How much of the drive `bytes` of files take. Btrfs compresses files and lets them share blocks,
+/// so the files of a drive can add up to more than its used space. Only a scan of the whole drive
+/// tells by how much.
+fn App.on_disk(a: App, bytes: u64) -> u64 {
+    let all = a.disk.bytes(0)
+    let used = a.space.total.saturating_sub(a.space.free)
+    if !std.os.linux() || !a.whole || a.reading || used == 0 || all <= used { return bytes }
+    (bytes.to_f64() * used.to_f64() / all.to_f64()).to_u64()
+}
+
+/// What will be free once the marked items, or else all matches, are gone for good. Items that
+/// this session moved to the Trash count until their space comes back. Space that another program
+/// frees also ends that wait, so the estimate can be too low but not too high.
+fn App.free_after(a: App) -> u64 {
+    let going = if a.selecting_items() || !a.bulk.nodes.is_empty() { a.bulk_size() } else { a.found() }
+    let waiting = a.drained.saturating_sub(a.space.free.saturating_sub(a.free_before))
+    std.num.min(a.space.free + a.on_disk(going) + waiting, a.space.total)
+}
+
 fn App.start_scan(mut a: App, root: str, now: u32) {
     a.busy = true
     a.reading = true
     a.flow = Flow { enabled: a.flow.enabled, open: a.flow.open, detail: a.flow.detail, turn: a.flow.turn }
     a.bars = [Bar {}; 15]
     a.disk = Disk.new(root, now)
+    a.disk.home = a.home.clone()
     a.focus = 0
     a.armed = false
     a.note = ""
     a.ebb = 0.0
     a.stale = 0.0
     a.volumes = .None
+    a.wanted = .None
+    a.space_asked = false
+    a.space_age = 0.0
+    // A new scan finds the Trash itself.
+    a.drained = 0
     a.nav_note = ""
     a.hover = .None
     a.mouse = .None
@@ -653,6 +735,10 @@ fn App.advance_bars(mut a: App, dt: f32) -> bool {
 /// Moves everything on by `dt` seconds. False when nothing moves any more.
 pub fn App.advance(mut a: App, dt: f32) -> bool {
     let moving = a.step_flow(dt) || a.reading
+    if std.os.linux() {
+        a.space_age += dt
+        if a.space_age > SPACE_EVERY && !a.navigating { a.read_space() }
+    }
     if a.advance_bars(dt) { moving = true }
     if a.reading {
         if a.stale > 0.0 {

@@ -58,11 +58,17 @@ nix run . -- "$HOME" --time
 
 Leech starts in your home directory. If it is unavailable, Leech starts at the filesystem root. An explicit path takes priority.
 
-Use **Folder…** (`Ctrl+O`) to choose a directory, **Home** to return to your home directory, or **Volumes** to scan a different mount. The picker uses Zenity. **Reveal** asks the desktop file manager to select the item and falls back to opening its parent.
+Use **Folder…** (`Ctrl+O`) to choose a directory, **Home** to return to your home directory, or **Drives** to switch drives. The picker uses Zenity. **Reveal** asks the desktop file manager to select the item and falls back to opening its parent.
+
+**Drives** (`V`) lists each physical drive once, with its model and how full it is. Leech follows LUKS, LVM and RAID down to the drive, shows a filesystem that spans several drives as one entry, and leaves out subvolumes, bind mounts, boot partitions, network shares and empty card readers. More filesystems on the same drive follow below it. Press `1`, `2` or `3` to switch directly. A switch cancels the running scan and clears marks.
+
+**Free now** is the free space on the drive that holds the scanned folder. Leech reads it again every few seconds and after each cleanup. **Free after cleanup** is an estimate. It adds your marked items, or else the cleanup candidates on the map, and what you moved to the Trash in this session. The Trash gives space back only when you empty it. On a whole drive, Leech scales the estimate because compressed and shared files take less space than their size.
+
+Press `Space`, or `Ctrl`-click, to mark the folder or file that is selected or under the pointer. Any folder can be marked to preview the result. Small files have no tile of their own, so mark their folder. Marks stay while you move through folders. A search or filter clears them. Press `Delete` to review. See [Find and review files and folders](#find-and-review-files-and-folders) for what Leech can move.
 
 The flake supplies Blood 0.0.23, Clang, wgpu-native and the desktop tools. The graphical view needs a Vulkan driver and a Wayland or X11 session. On x86-64 the Blood compiler requires x86-64-v3. Tested on x86-64 NixOS with Wayland.
 
-The Nix build enables liquid tiles and the 3D view through Vulkan. If a material cannot load, Leech falls back to flat tiles or hides the 3D control. The flake applies `tools/blood-ui-linux-materials.patch` to the pinned Blood UI at compile time. Use `nix develop` for local builds; the stock Linux UI lacks the material registration function. Scans count allocated blocks, skip mounted subdirectories and do not follow directory symlinks. Scan each mounted volume separately. Reflinks can count more than once. The desktop actions use xdg-open and GIO Trash.
+The Nix build enables liquid tiles and the 3D view through Vulkan. If a material cannot load, Leech falls back to flat tiles or hides the 3D control. This fork pins the UI library from [ShareX/blood](https://github.com/ShareX/blood), which draws the materials on Linux; [PATCHES.md](PATCHES.md) has the details. Scans count allocated blocks and do not follow directory symlinks. A scan of `/` includes the mounted Btrfs subvolumes of the same filesystem, such as `/home`. It skips snapshots, automounts, network shares, other drives and bind mounts of folders that it counts already. Reflinks and compressed files can add up to more than the used space. The desktop actions use xdg-open and GIO Trash.
 
 The Linux scan lists the Nix store, Cargo registry and Git downloads, Flatpak installations and common distribution package caches for inspection. These totals include installed software and shared data. Leech disables Trash for those trees and their enclosing caches. Use the owning package manager to check what can be removed.
 
@@ -108,15 +114,15 @@ Switch to **3D** to follow a large file through its parent folders. Each layer h
 - Search by path or category. Combine categories with size and age filters. **Matches only** resizes the map to show the results.
 - Click a file or a folder title to inspect it. Double-click a folder to enter it. Press Escape to clear your selection or go up a level.
 - On macOS, right-click or Control-click for the context menu. **Open** enters a folder in Leech. The sidebar **Open** button (⌘O) opens it in Finder. **Reveal** selects the item in Finder. **Copy Path** (⌥⌘C) copies the full path.
-- On the macOS **All files** map, ⌘-click to add or remove items. Select a folder or its contents, never both. Press Delete or choose **Move to Trash…** to review paths and the total size. Use **Back** to edit the list. Only the final confirmation moves items.
-- Manual cleanup covers eligible local folders and large files in your home folder. A folder includes all its contents. Leech blocks system locations, standard home folders themselves, hidden paths, app bundles, detected Git checkouts, shared files and incomplete folders. Use Xcode to manage simulator runtimes.
+- On the **All files** map, ⌘-click on macOS or `Ctrl`-click on Linux to add or remove items. Select a folder or its contents, never both. Press Delete or choose **Move to Trash…** to review paths and the total size. Use **Back** to edit the list. Only the final confirmation moves items.
+- Manual cleanup covers eligible local folders and large files in your home folder. A folder includes all its contents. Leech blocks system locations, standard home folders themselves, hidden paths, app bundles, detected Git checkouts, shared files and incomplete folders. On Linux, Leech also refuses a folder when anything in it changed after the scan. Use Xcode to manage simulator runtimes.
 
 ![Leech showing a folder and a file in the cleanup review](docs/review.jpg)
 
 - In **Cleanup**, check multiple folders across pages. In 3D, open **Review folders** first. Select **Review** to see the paths and combined size. Use **Back** to edit the selection.
 - Click **This Mac** to clear the file trace and return to the root. Drag the 3D map to turn it.
 
-**Check each path before you move it.** Leech uses file and folder names to identify cleanup candidates. A match can still contain files you need. On macOS, the confirmation moves the selected files or folders to the Trash. Each move can succeed or fail independently. Leech never empties the Trash. The size estimate can differ from the space you recover.
+**Check each path before you move it.** Leech uses file and folder names to identify cleanup candidates. A match can still contain files you need. On macOS and Linux, the confirmation moves the selected files or folders to the Trash. Each move can succeed or fail independently. Leech never empties the Trash. The size estimate can differ from the space you recover.
 
 ## Git worktrees
 

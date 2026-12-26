@@ -1,0 +1,182 @@
+/// Which Linux mounts belong to one scan. No drawing here.
+namespace leech
+
+/// One line of `/proc/self/mountinfo`.
+struct MountPoint {
+    id: u64
+    /// The mount that this one was mounted on.
+    parent: u64
+    /// `major:minor` of the filesystem. All subvolumes of one Btrfs filesystem share it.
+    device: str
+    /// The folder of the filesystem that is mounted here.
+    root: str
+    path: str
+    kind: str
+    source: str
+}
+
+/// Reads mountinfo, newest mount first. Only the newest mount at a path is visible, and nothing
+/// below a folder that a later mount covers.
+fn mount_table(info: str) -> Vec<MountPoint> {
+    let out: Vec<MountPoint> = []
+    let seen: Set<str> = Set.new()
+    let below: std.Map<u64, (u64, str)> = std.Map.new()
+    let lines = info.lines()
+    for i in 0..lines.len() {
+        let fields = lines[lines.len() - 1 - i].split(" ")
+        if fields.len() < 10 { continue }
+        let id = std.num.parse_u64(fields[0]) ?? 0
+        if id == 0 { continue }
+        // A variable number of optional fields ends with a single dash.
+        let dash: u64 = 6
+        while dash < fields.len() && fields[dash] != "-" { dash += 1 }
+        if dash + 2 >= fields.len() { continue }
+        let path = mount_path(fields[4])
+        let parent = std.num.parse_u64(fields[1]) ?? 0
+        below.insert(id, (parent, path.clone()))
+        if !seen.insert(path.clone()) { continue }
+        out.push(MountPoint { id, parent, device: fields[2].clone(), root: mount_path(fields[3]), path: move path, kind: fields[dash + 1].clone(), source: mount_path(fields[dash + 2]) })
+    }
+    uncovered(out, below)
+}
+
+/// A mount is reachable when the nearest reachable mount above its path is also the one that it
+/// was mounted on. Else a later mount on a folder in between hides it.
+priv fn uncovered(table: Vec<MountPoint>, below: std.Map<u64, (u64, str)>) -> Vec<MountPoint> {
+    let order: Vec<u64> = []
+    for i in 0..table.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering => table[a].path.len().cmp(table[b].path.len()) }
+    let shown: Vec<u64> = []
+    for i in order {
+        // Mounts can be stacked on one path. Step down to the mount around that path.
+        let on = table[i].parent
+        for _ in 0..below.len() {
+            let .Some(next) = below.get_view(on) else { break }
+            if next.1 != table[i].path { break }
+            on = next.0
+        }
+        // The parent of the topmost mount is outside this process's view.
+        let known = below.get_view(on).is_some()
+        let around: Option<u64> = .None
+        for s in shown { if path_inside(table[i].path, table[s].path) { around = .Some(s) } }
+        let hidden = if around is .Some(s) { known && table[s].id != on } else { false }
+        if !hidden { shown.push(i) }
+    }
+    let out: Vec<MountPoint> = []
+    for i in 0..table.len() { if shown.contains(i) { out.push(table[i].clone()) } }
+    out
+}
+
+/// A Btrfs subvolume and the subvolume it is a snapshot of. Zero when it is neither.
+struct Subvolume {
+    path: str
+    id: Uuid = Uuid {}
+    origin: Uuid = Uuid {}
+}
+
+@derive(Copy, std.Eq) struct Uuid { high: u64 = 0, low: u64 = 0 }
+
+/// The first entry is the scanned folder and always stays. Of a snapshot and its origin only the
+/// one with the shorter path is counted, so a `/home` that was restored from a snapshot stays too.
+fn drop_snapshots(found: Vec<Subvolume>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..found.len() {
+        let repeats = false
+        for k in 0..found.len() {
+            if k == i { continue }
+            let related = found[i].origin != Uuid {} && found[i].origin == found[k].id || found[k].origin != Uuid {} && found[k].origin == found[i].id
+            if related && (k == 0 || found[k].path.len() < found[i].path.len() || found[k].path.len() == found[i].path.len() && k < i) { repeats = true; break }
+        }
+        if !repeats { out.push(found[i].path.clone()) }
+    }
+    out
+}
+
+/// True when `path` is `folder` or lies inside it.
+fn path_inside(path: str, folder: str) -> bool {
+    folder == "/" || path == folder || path.starts_with("$folder/")
+}
+
+/// Snapshots repeat files that the scan already counts.
+fn snapshot_path(path: str) -> bool {
+    for name in path.split("/") {
+        if name == ".snapshots" || name == "@snapshots" || name == ".snapshot" || name.starts_with("timeshift-btrfs") { return true }
+    }
+    false
+}
+
+priv fn join_root(root: str, below: str) -> str {
+    if below == "" || below == "/" { return root.clone() }
+    let tail = if below.starts_with("/") { below.clone() } else { "/$below" }
+    if root == "/" { tail } else { "$root$tail" }
+}
+
+/// The mount that holds `path`.
+fn mount_of(table: Vec<MountPoint>, path: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..table.len() {
+        if !path_inside(path, table[i].path) { continue }
+        if best is .Some(b) { if table[b].path.len() >= table[i].path.len() { continue } }
+        best = .Some(i)
+    }
+    best
+}
+
+/// The mount points below `root` that show another part of the same filesystem. `/` then includes
+/// a `/home` subvolume. A bind mount of a folder that the scan reaches anyway is left out, or its
+/// files would count twice. Other drives, automounts and network shares have another device.
+fn follow_mounts(table: Vec<MountPoint>, root: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(top) = mount_of(table, root) else { return out }
+    let base = table[top].path.clone()
+    let device = table[top].device.clone()
+    let here = join_root(table[top].root, if base == "/" { root.clone() } else { root[base.len()..root.len()].clone() })
+    let covered: Vec<str> = [here.clone()]
+    let near: Vec<u64> = []
+    for i in 0..table.len() {
+        let m: view MountPoint = table[i]
+        if m.device != device || m.path == root || !path_inside(m.path, root) || snapshot_path(m.path) || snapshot_path(m.root) { continue }
+        // A mount inside another drive's mount cannot be reached.
+        let behind = for other in table {
+            if other.device != device && other.path != m.path && path_inside(other.path, root) && other.path != root && path_inside(m.path, other.path) { break true }
+        } else { false }
+        if !behind { near.push(i) }
+    }
+    near.sort_by { (a: u64, b: u64) -> Ordering =>
+        let by_root = table[a].root.len().cmp(table[b].root.len())
+        if by_root == .Equal { table[a].path.cmp(table[b].path) } else { by_root }
+    }
+    for i in near {
+        let m: view MountPoint = table[i]
+        // A subvolume that is mounted onto itself hides nothing and repeats nothing.
+        let below = if root == "/" { m.path.clone() } else { m.path[root.len()..m.path.len()].clone() }
+        let itself = join_root(here, below) == m.root
+        let again = false
+        if !itself {
+            for c in covered { if path_inside(m.root, c) || path_inside(c, m.root) { again = true; break } }
+        }
+        if again { continue }
+        covered.push(m.root.clone())
+        out.push(m.path.clone())
+    }
+    out
+}
+
+/// Reads this process's mounts with the scanner's own system calls.
+fn read_mounts() -> Vec<MountPoint> needs { std.os.Libc } {
+    try {
+        let proc = std.os.DirFd.open_dir("/proc/self")?
+        defer std.os.DirFd.close_quiet(move proc)
+        let file = proc.open_at_bytes("mountinfo", 0, 0)?
+        defer std.os.close_quiet(move file)
+        let all = std.bytes.Bytes.new()
+        let part = std.bytes.Bytes.zeroed(16384)
+        loop {
+            let n = { let into: [u8] = part.slice_mut(0, 16384); file.read(mut into)? }
+            if n == 0 { break }
+            all.push_bytes(part.view_range(0, n))
+            continue()
+        }
+        mount_table(std.text.from_utf8_lossy(all.view_of()))
+    } catch { std.os.Errno { .. } => [] }
+}

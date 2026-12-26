@@ -1252,8 +1252,8 @@ test "folder shortcuts target the current map folder without an inspector" {
     assert a.jobs.len() == 1 && a.jobs[0] is .OpenFolder { path: "/x" }
 }
 
-test "Mac file selection reviews individual files and only subtracts successful moves" {
-    if std.os.target_os() != 1 { return }
+test "file selection reviews individual files and only subtracts successful moves" {
+    if std.os.target_os() == 2 { return }
     provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("leechfiles")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -1321,7 +1321,7 @@ test "Mac file selection reviews individual files and only subtracts successful 
 }
 
 test "file cleanup excludes protected paths and drops stale selections" {
-    if std.os.target_os() != 1 { return }
+    if std.os.target_os() == 2 { return }
     provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("leechfiles")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -1396,7 +1396,7 @@ test "one click selects a folder and a second rapid click enters it" {
 }
 
 test "manual folder review uses exact paths, disjoint selections, Delete and explicit confirmation" {
-    if std.os.target_os() != 1 { return }
+    if std.os.target_os() == 2 { return }
     provide { ui.WindowHost, std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("leechpick")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -1419,10 +1419,13 @@ test "manual folder review uses exact paths, disjoint selections, Delete and exp
         let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
         let sh = ui.Window.headless(.Dark)
         let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
-        map_click(mut sh, mut scene, mut a, r, 1u32 << ui.engine.BUTTON_SHIFT, 1_000_000_000)
-        assert a.menu && a.picked == Option.Some(folder) && a.jobs.is_empty()
-        a.act(.CopyPath)
-        assert a.copy_path == Option.Some("$root/Archive")
+        // Only macOS has a context menu.
+        map_click(mut sh, mut scene, mut a, r, if std.os.target_os() == 1 { 1u32 << ui.engine.BUTTON_SHIFT } else { 0 }, 1_000_000_000)
+        assert a.menu == (std.os.target_os() == 1) && a.picked == Option.Some(folder) && a.jobs.is_empty()
+        if std.os.target_os() == 1 {
+            a.act(.CopyPath)
+            assert a.copy_path == Option.Some("$root/Archive")
+        }
         a.act(.Press { x: f.x + 5.0, y: f.y + 5.0, gesture: .Extend })
         assert a.bulk.nodes.len() == 1 && a.note != ""
         map_click(mut sh, mut scene, mut a, z, ui.engine.mac_mod_bits(ui.Mods { cmd: true }), 2_000_000_000)
@@ -1451,7 +1454,7 @@ test "manual folder review uses exact paths, disjoint selections, Delete and exp
 }
 
 test "manual cleanup blocks protected trees and detects nested checkout changes before Trash" {
-    if std.os.target_os() != 1 { return }
+    if std.os.target_os() == 2 { return }
     provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("leechguard")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -1475,7 +1478,7 @@ test "manual cleanup blocks protected trees and detects nested checkout changes 
         assert same_entry(path, identity, false) && !same_folder(path, identity, bytes, files)
         a.disk.root = "/System/Volumes/Data/System/Library/AssetsV2/com_apple_MobileAsset_iOSSimulatorRuntime"
         a.picked = .Some(good)
-        assert selection_hint(a, good).contains("Xcode")
+        if std.os.target_os() == 1 { assert selection_hint(a, good).contains("Xcode") }
         a.act(.ReviewBulk)
         a.act(.MoveBulk)
         assert !a.bulk.review && a.jobs.is_empty()

@@ -1,0 +1,139 @@
+/// The drives in the top bar: one entry per physical drive, however many partitions, encryption
+/// layers, subvolumes and bind mounts sit on it. All I/O runs on the desktop worker.
+namespace leech
+
+/// One mounted filesystem and the drive that holds it.
+struct Filesystem {
+    mount: Mount
+    drive: str
+}
+
+/// Boot partitions are small and hold nothing to clean.
+priv fn boot_path(path: str) -> bool { path_inside(path, "/boot") || path_inside(path, "/efi") }
+
+/// One mount for each filesystem that is on a block device: `/` if it is one of them, else the
+/// mount that shows the most of it.
+fn local_mounts(table: Vec<MountPoint>) -> Vec<MountPoint> {
+    let out: Vec<MountPoint> = []
+    for m in table {
+        if m.path != "/" && (!m.source.starts_with("/dev/") || !mount_visible(m.path) || boot_path(m.path) || snapshot_path(m.path)) { continue }
+        if m.path.contains("�") { continue }
+        let known = false
+        for i in 0..out.len() {
+            if out[i].device != m.device { continue }
+            known = true
+            if better_mount(m, out[i]) { out[i] = m.clone() }
+            break
+        }
+        if !known { out.push(m.clone()) }
+    }
+    out
+}
+
+priv fn better_mount(a: MountPoint, b: MountPoint) -> bool {
+    if a.path == "/" || b.path == "/" { return a.path == "/" }
+    if a.root.len() != b.root.len() { return a.root.len() < b.root.len() }
+    if a.path.len() != b.path.len() { return a.path.len() < b.path.len() }
+    a.path < b.path
+}
+
+/// Groups filesystems by drive. The drive with `/` is first. `/`, or else the largest filesystem,
+/// stands for its drive, and the others follow it from large to small.
+fn group_drives(found: Vec<Filesystem>) -> Vec<Mount> {
+    let order: Vec<Filesystem> = found.clone()
+    order.sort_by { (a: Filesystem, b: Filesystem) -> Ordering =>
+        if (a.mount.path == "/") != (b.mount.path == "/") { return if a.mount.path == "/" { .Less } else { .Greater } }
+        if a.mount.space.total != b.mount.space.total { return b.mount.space.total.cmp(a.mount.space.total) }
+        a.mount.path.cmp(b.mount.path)
+    }
+    let firsts: Vec<Filesystem> = []
+    let done: Set<str> = Set.new()
+    for f in order { if done.insert(f.drive.clone()) { firsts.push(f.clone()) } }
+    // Keep the number keys steady: other drives go by path, not by size.
+    firsts.sort_by { (a: Filesystem, b: Filesystem) -> Ordering => a.mount.path.cmp(b.mount.path) }
+    let out: Vec<Mount> = []
+    for first in firsts {
+        out.push(first.mount.clone())
+        for other in order {
+            if other.drive != first.drive || other.mount.path == first.mount.path { continue }
+            out.push(Mount { child: true, ..other.mount.clone() })
+        }
+    }
+    out
+}
+
+/// The row of the `n`th drive, counted from zero. Partitions do not count.
+fn drive_row(rows: Vec<Mount>, n: u64) -> Option<u64> {
+    let left = n
+    for i in 0..rows.len() {
+        if rows[i].child { continue }
+        if left == 0 { return .Some(i) }
+        left -= 1
+    }
+    .None
+}
+
+priv fn base_name(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+
+/// Follows LUKS, LVM, RAID and partitions down to the drives. More than one drive can hold a
+/// filesystem. Btrfs reports a device number of its own, so the kernel's name then comes from the
+/// mount's source. Nothing when the kernel does not tell.
+priv fn drives_of(m: MountPoint) -> Vec<str> needs { std.sys.Fs } {
+    let name = base_name(std.sys.Fs.read_link("/sys/dev/block/${m.device}") ?? "")
+    if name == "" {
+        if !m.source.starts_with("/dev/") { return [] }
+        name = base_name(std.sys.Fs.read_link(m.source) ?? m.source)
+    }
+    let out: Vec<str> = []
+    let left: Vec<str> = [move name]
+    // Every step goes one layer down. The limit only guards against a broken sysfs.
+    for _ in 0..256 {
+        let at = try { left.pop()? } catch { NotFound {} => break }
+        if !(std.sys.Fs.exists("/sys/class/block/$at") ?? false) { continue }
+        let below = std.sys.Fs.list("/sys/class/block/$at/slaves") ?? []
+        if !below.is_empty() { for b in below { left.push(b.name.clone()) }; continue }
+        if std.sys.Fs.exists("/sys/class/block/$at/partition") ?? false {
+            let link = std.sys.Fs.read_link("/sys/class/block/$at") ?? ""
+            left.push(base_name(std.path.parent(link) ?? ""))
+            continue
+        }
+        if !out.contains(at) { out.push(move at) }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn joined(names: Vec<str>, by: str) -> str {
+    let out = ""
+    for n in names { if out != "" { out.push(by) }; out.push(n) }
+    out
+}
+
+/// Disk images, memory, optical discs and empty card readers are not drives to clean.
+priv fn no_drive(name: str) -> bool needs { std.sys.Fs } {
+    for prefix in ["loop", "zram", "ram", "sr", "fd"] { if name.starts_with(prefix) { return true } }
+    (std.sys.Fs.read_text("/sys/class/block/$name/size") ?? "0").trim() == "0"
+}
+
+priv fn drive_model(name: str) -> str needs { std.sys.Fs } {
+    for file in ["model", "name"] {
+        let text = (std.sys.Fs.read_text("/sys/class/block/$name/device/$file") ?? "").trim().clone()
+        if text != "" { return text }
+    }
+    name.clone()
+}
+
+fn linux_drives() -> Vec<Mount> needs { std.sys.Fs, Volume } {
+    let raw = std.sys.Fs.read("/proc/self/mountinfo") ?? []
+    let found: Vec<Filesystem> = []
+    for m in local_mounts(mount_table(std.text.from_utf8_lossy(raw.view_of()))) {
+        let drives = drives_of(m)
+        if drives.len() == 1 && m.path != "/" && no_drive(drives[0]) { continue }
+        // Containers, ZFS and unusual drivers name no drive. Their filesystem still has to be reachable.
+        let title = if drives.is_empty() { if m.path == "/" { "Filesystem" } else { base_name(m.source) } }
+            else if drives.len() == 1 { drive_model(drives[0]) } else { "${drives.len()} drives (${joined(drives, ", ")})" }
+        let drive = if drives.is_empty() { m.source.clone() } else { joined(drives, "+") }
+        found.push(Filesystem { drive, mount: Mount { id: m.id, path: m.path.clone(), title, space: space_of(m.path) } })
+    }
+    group_drives(found)
+}

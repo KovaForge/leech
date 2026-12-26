@@ -11,6 +11,11 @@ priv const CHUNK: u64 = 256 * 1024
 priv const DATALESS: u32 = 0x4000_0000
 /// Linux `statx` marks the root of a mount, even one on the same device.
 priv const MOUNT_ROOT: u64 = 0x2000
+/// Every Btrfs subvolume starts with this inode.
+priv const SUBVOLUME_INO: u64 = 256
+/// `BTRFS_IOC_GET_SUBVOL_INFO` and the size of its answer. It needs no privileges.
+priv const SUBVOL_INFO: u64 = 0x81F8_943C
+priv const SUBVOL_INFO_SIZE: u64 = 504
 
 /// What `getattrlistbulk(2)` must return for every entry of a folder, as bits of `<sys/attr.h>`.
 @repr(C) @derive(Copy) priv struct Want {
@@ -41,6 +46,7 @@ pub shareable extern service Folder {
     @target(os: "windows") priv fn close_find(handle: u64) -> i32 = "FindClose"
     @target(os: "windows") priv fn last_error() -> u32 = "GetLastError"
     @target(os: "macos") priv fn read_some(fd: i32, mut want: Want, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
+    @target(os: "linux") priv fn device_info(fd: i32, request: u64, @ptr mut out: [u8]) -> i32 = "ioctl"
 }
 
 /// One entry of a folder. Its name is `raw[name_at..name_end]`.
@@ -53,6 +59,8 @@ priv struct Entry {
     dir: bool = false
     /// Something else is mounted here.
     mounted: bool = false
+    /// A Btrfs subvolume that is not mounted by itself.
+    subvolume: bool = false
     flags: u32 = 0
     device: u64 = 0
     ino: u64 = 0
@@ -104,7 +112,7 @@ priv fn entry_at(raw: [u8], at: u64) -> Entry {
 pub const NONE: u32 = 0xFFFF_FFFF
 
 /// A folder to list.
-priv struct Work { id: u32, path: std.bytes.Bytes, cargo_project: u32 = NONE, identity: EntryId = EntryId {}, cleanup: u8 = CLEANUP_NORMAL }
+priv struct Work { id: u32, path: std.bytes.Bytes, cargo_project: u32 = NONE, identity: EntryId = EntryId {}, cleanup: u8 = CLEANUP_NORMAL, boundary: bool = false }
 
 /// One listed folder. Its own entries are `kids[kids_at..kids_end]` and `links[links_at..links_end]`.
 @derive(Copy) priv struct Listed {
@@ -187,13 +195,34 @@ pub fn Scan.run(s: Scan, root: str) needs { std.tasks.Tasks, std.os.Libc, Folder
             if cleanup == CLEANUP_NORMAL { cleanup = CLEANUP_PROTECTED }
         }
     }
+    let follow: Vec<str> = if std.os.linux() { scan_mounts(actual) } else { [] }
     s.open.store(1, .Release)
     let path = std.bytes.Bytes.with_capacity(actual.len())
     path.push_str(actual)
     let _ = s.todo.send(Work { id: 0, path, cleanup })
     let n = std.num.clamp(std.os.cpu_count(), 2, MAX_WORKERS)
-    std.tasks.parallel_for(n, |_: u64| -> () { list_all(s) })
+    std.tasks.parallel_for(n, |_: u64| -> () { list_all(s, follow) })
     s.found.close()
+}
+
+/// The mounts to follow, without snapshots under an ordinary name such as `/mnt/rollback`.
+priv fn scan_mounts(root: str) -> Vec<str> needs { std.os.Libc, Folder } {
+    let found: Vec<Subvolume> = [subvolume_at(root)]
+    for path in follow_mounts(read_mounts(), root) { found.push(subvolume_at(path)) }
+    drop_snapshots(found)
+}
+
+priv fn subvolume_at(path: str) -> Subvolume needs { std.os.Libc, Folder } {
+    let none = Subvolume { path: path.clone() }
+    try {
+        let dir = std.os.DirFd.open_path_bytes(path, false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let raw = std.bytes.Bytes.zeroed(SUBVOL_INFO_SIZE)
+        let code = { let into: [u8] = raw.slice_mut(0, SUBVOL_INFO_SIZE); subvolume_info(dir.raw_fd(), mut into) }
+        if code != 0 { return none }
+        let info: [u8] = raw.view_of()
+        Subvolume { path: path.clone(), id: Uuid { high: std.bytes.load_u64_le(info, 296), low: std.bytes.load_u64_le(info, 304) }, origin: Uuid { high: std.bytes.load_u64_le(info, 312), low: std.bytes.load_u64_le(info, 320) } }
+    } catch { std.os.Errno { .. } => none }
 }
 
 priv fn canonical_linux_path(path: str, follow_final: bool) -> Option<str> needs { std.os.Libc } {
@@ -251,7 +280,8 @@ pub fn Scan.merge_into(s: Scan, mut d: Disk, budget_ns: u64) -> bool {
     }
 }
 
-priv fn list_all(s: Scan) needs { std.os.Libc, Folder } {
+/// `follow` holds the mount points that belong to this scan.
+priv fn list_all(s: Scan, follow: Vec<str>) needs { std.os.Libc, Folder } {
     let mine: Vec<Work> = []
     let buf = std.bytes.Bytes.zeroed(if std.os.target_os() == 2 { 16385 } else { CHUNK })
     let out = Batch.new()
@@ -267,7 +297,7 @@ priv fn list_all(s: Scan) needs { std.os.Libc, Folder } {
         }
         let job = try { mine.pop()? } catch { NotFound {} => continue() }
         let known = mine.len()
-        if !s.stop.load(.Acquire) { s.list(job, mut buf, mut mine, mut out) }
+        if !s.stop.load(.Acquire) { s.list(job, follow, mut buf, mut mine, mut out) }
         let added = mine.len() - known
         let now = std.perf.now_ns()
         if out.listed.len() >= 512 || now - sent > 30_000_000 { s.send(mut out); sent = now }
@@ -293,19 +323,21 @@ priv fn Scan.send(s: Scan, mut out: Batch) {
 }
 
 /// Lists one folder into `out` and puts its subfolders on `mine`.
-priv fn Scan.list(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder } {
+priv fn Scan.list(s: Scan, job: Work, follow: Vec<str>, mut buf: std.bytes.Bytes, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder } {
     let me = Listed { id: job.id, cleanup: job.cleanup, identity: job.identity, loose: 0, files: 0, newest: 0, marks: 0, kids_at: out.kids.len().to_u32(), links_at: out.links.len().to_u32() }
+    // A move to the Trash cannot carry a mount. This also keeps every folder around it in place.
+    me.skipped = job.boundary
     if std.os.target_os() == 2 {
         s.list_windows(job, mut buf, mut me, mut mine, mut out)
     } else {
-        s.list_unix(job, mut buf, mut me, mut mine, mut out)
+        s.list_unix(job, follow, mut buf, mut me, mut mine, mut out)
     }
     me.kids_end = out.kids.len().to_u32()
     me.links_end = out.links.len().to_u32()
     out.listed.push(me)
 }
 
-priv fn Scan.list_unix(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut me: Listed, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder } {
+priv fn Scan.list_unix(s: Scan, job: Work, follow: Vec<str>, mut buf: std.bytes.Bytes, mut me: Listed, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder } {
     try {
         let dir = std.os.DirFd.open_path_bytes(job.path.view_of(), false)?
         defer std.os.DirFd.close_quiet(move dir)
@@ -324,14 +356,14 @@ priv fn Scan.list_unix(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut me: Lis
                 }
             }
         } else if std.os.linux() {
-            s.list_linux(job, dir, mut buf, mut mine, mut out, mut me)?
+            s.list_linux(job, follow, dir, mut buf, mut mine, mut out, mut me)?
         } else {
             me.denied = true
         }
     } catch { std.os.Errno { .. } => me.denied = true }
 }
 
-priv fn Scan.list_linux(s: Scan, job: Work, dir: std.os.DirFd, mut buf: std.bytes.Bytes, mut mine: Vec<Work>, mut out: Batch, mut me: Listed) needs { std.os.Libc } fails { std.os.Errno } {
+priv fn Scan.list_linux(s: Scan, job: Work, follow: Vec<str>, dir: std.os.DirFd, mut buf: std.bytes.Bytes, mut mine: Vec<Work>, mut out: Batch, mut me: Listed) needs { std.os.Libc, Folder } fails { std.os.Errno } {
     let dev = std.sys.stat_dev(dir.borrow().fstat()?)
     let cur = std.os.DirCursor.new()
     while !s.stop.load(.Acquire) {
@@ -343,9 +375,49 @@ priv fn Scan.list_linux(s: Scan, job: Work, dir: std.os.DirFd, mut buf: std.byte
                 continue
             }
         }
-        if e.mounted { me.skipped = true; continue }
-        s.add_entry(job, dir, e, buf.view_range(raw.name_off, raw.name_off + raw.name_len), mut mine, mut out, mut me)
+        let name = buf.view_range(raw.name_off, raw.name_off + raw.name_len)
+        if e.mounted || e.subvolume {
+            let inside = e.dir && (if e.mounted { followed(job.path.view_of(), name, follow) } else { !snapshot(dir, name) })
+            if !inside { me.skipped = true; continue }
+            e.mounted = false
+            e.subvolume = true
+        }
+        s.add_entry(job, dir, e, name, mut mine, mut out, mut me)
     }
+}
+
+priv fn child_path(folder: [u8], name: [u8]) -> std.bytes.Bytes {
+    let path = std.bytes.Bytes.with_capacity(folder.len + name.len + 1)
+    path.push_bytes(folder)
+    if path.byte(path.len() - 1) != '/' { path.push_byte('/') }
+    path.push_bytes(name)
+    path
+}
+
+priv fn followed(folder: [u8], name: [u8], follow: Vec<str>) -> bool {
+    if follow.is_empty() { return false }
+    let path = child_path(folder, name)
+    for f in follow { if same(path.view_of(), f) { return true } }
+    false
+}
+
+/// A snapshot shares its blocks with a subvolume that the scan counts too. Btrfs records where a
+/// snapshot came from. A subvolume that cannot be opened is listed, so that it shows as unread.
+priv fn snapshot(dir: std.os.DirFd, name: [u8]) -> bool needs { std.os.Libc, Folder } {
+    if snapshot_path(std.text.from_utf8_lossy(name)) { return true }
+    try {
+        let child = dir.open_dir_at_nofollow_bytes(name)?
+        defer std.os.DirFd.close_quiet(move child)
+        let raw = std.bytes.Bytes.zeroed(SUBVOL_INFO_SIZE)
+        let code = { let into: [u8] = raw.slice_mut(0, SUBVOL_INFO_SIZE); subvolume_info(child.raw_fd(), mut into) }
+        let info: [u8] = raw.view_of()
+        // The parent's UUID: zero unless this is a snapshot.
+        code == 0 && (std.bytes.load_u64_le(info, 312) | std.bytes.load_u64_le(info, 320)) != 0
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv fn subvolume_info(fd: i32, mut out: [u8]) -> i32 needs { Folder } {
+    if std.os.linux() { Folder.device_info(fd, SUBVOL_INFO, mut out) } else { -1 }
 }
 
 /// `STATX_ATTR_MOUNT_ROOT` also catches same-device bind mounts. Older kernels still let us
@@ -363,9 +435,13 @@ priv fn linux_entry(dir: std.os.DirFd, dev: u64, buf: std.bytes.Bytes, raw: std.
     }
     if ok {
         let kind = st.mode & 0xF000
+        let elsewhere = st.dev() != dev
+        // Only a kernel that reports mounts can tell a nested subvolume from one.
+        let subvolume = elsewhere && kind == 0x4000 && st.ino == SUBVOLUME_INO &&
+            (st.attributes_mask & MOUNT_ROOT) != 0 && (st.attributes & MOUNT_ROOT) == 0
         return Entry {
             end: 0, regular: kind == 0x8000, dir: kind == 0x4000
-            mounted: st.dev() != dev || (st.attributes & MOUNT_ROOT) != 0
+            mounted: (elsewhere && !subvolume) || (st.attributes & MOUNT_ROOT) != 0, subvolume
             device: st.dev(), nanos: st.mtime_nsec, ino: st.ino, links: st.nlink, bytes: st.blocks * 512, modified: seconds(st.mtime_sec)
         }
     }
@@ -384,7 +460,7 @@ priv fn seconds(time: i64) -> u32 { std.num.clamp(time, 0, 0xFFFF_FFFF).to_u32()
 
 priv fn Scan.add_entry(s: Scan, job: Work, dir: std.os.DirFd, e: Entry, name: [u8], mut mine: Vec<Work>, mut out: Batch, mut me: Listed) needs { std.os.Libc } {
     // Small files do not get nodes. Their parent must still remember unsafe entries.
-    if std.os.target_os() == 1 && ((!e.dir && (!e.regular || e.links != 1 || e.clones > 1)) ||
+    if std.os.target_os() != 2 && ((!e.dir && (!e.regular || e.links != 1 || e.clones > 1)) ||
         (name[0] == '.' && !same(name, ".DS_Store")) || e.device == 0 || e.ino == 0) { me.protected = true }
     let mark = if job.cleanup == CLEANUP_NORMAL { mark_of(name, e.regular) } else { 0 }
     if mark != CACHE_TAG || (e.regular && (e.flags & DATALESS) == 0 && valid_cache_tag(dir, e.ino)) {
@@ -399,14 +475,11 @@ priv fn Scan.add_entry(s: Scan, job: Work, dir: std.os.DirFd, e: Entry, name: [u
     if e.dir {
         let id = s.next_id.fetch_add(1, .Relaxed)
         out.add_kid(id, name, true, 0, 0)
-        let path = std.bytes.Bytes.with_capacity(job.path.len() + name.len + 1)
-        path.push_bytes(job.path.view_of())
-        if path.byte(path.len() - 1) != '/' { path.push_byte('/') }
-        path.push_bytes(name)
+        let path = child_path(job.path.view_of(), name)
         let identity = EntryId { device: e.device, ino: e.ino, seconds: e.modified, nanos: e.nanos }
         let cleanup = if job.cleanup != CLEANUP_NORMAL { CLEANUP_NESTED }
             else if std.os.linux() { linux_cleanup(path.view_of(), s.linux_roots) } else { CLEANUP_NORMAL }
-        mine.push(Work { id, path, identity, cleanup })
+        mine.push(Work { id, path, identity, cleanup, boundary: e.subvolume })
         return
     }
     me.files += 1
@@ -416,14 +489,17 @@ priv fn Scan.add_entry(s: Scan, job: Work, dir: std.os.DirFd, e: Entry, name: [u
     if e.bytes >= BIG_FILE {
         id = s.next_id.fetch_add(1, .Relaxed)
         out.add_kid(id, name, false, if shared { 0 } else { e.bytes }, e.modified)
-        if std.os.target_os() == 1 && e.regular && !shared && !skip_entry(e) && e.device != 0 && e.ino != 0 {
+        if std.os.target_os() != 2 && e.regular && !shared && !skip_entry(e) && e.device != 0 && e.ino != 0 {
             out.file_ids.push((id, EntryId { device: e.device, ino: e.ino, seconds: e.modified, nanos: e.nanos }))
         }
     } else if !shared { me.loose += e.bytes }
     // On APFS, inodes and clone IDs come from the same counter of the volume. A file's first
     // clone ID is its inode, so the two never name different files.
-    if shared && e.bytes > 0 { out.links.push(Link { shared: if e.clones > 1 { e.clone_id } else { e.ino }, id, bytes: e.bytes }) }
+    if shared && e.bytes > 0 { out.links.push(Link { shared: if e.clones > 1 { e.clone_id } else if std.os.linux() { linux_link(e.device, e.ino) } else { e.ino }, id, bytes: e.bytes }) }
 }
+
+/// Subvolumes number their inodes separately, so a scan can meet the same inode twice.
+priv fn linux_link(device: u64, ino: u64) -> u64 { ino ^ device.wrapping_mul(0x9E37_79B9_7F4A_7C15) }
 
 fn Batch.add_kid(mut b: Batch, id: u32, name: [u8], dir: bool, bytes: u64, newest: u32) {
     let name_at = b.names.len().to_u32()
@@ -471,24 +547,68 @@ priv fn valid_cache_tag(dir: std.os.DirFd, ino: u64) -> bool needs { std.os.Libc
 /// A parent mtime alone cannot detect a new checkout or unreadable child deeper down.
 /// Reuse the scanner on the worker, then check the selected directory again.
 fn same_folder(path: str, identity: EntryId, bytes: u64, files: u32) -> bool needs { std.os.Libc, Folder } {
-    if std.os.target_os() != 1 || !same_entry(path, identity, false) { return false }
+    if std.os.target_os() == 2 || !same_entry(path, identity, false) { return false }
+    // The caller already checked the path relative to the home folder.
+    let .Some(d) = reread(path, PROJECT) else { return false }
+    !d.nodes[0].protected && !d.nodes[0].incomplete && d.bytes(0) == bytes &&
+        d.files == files.to_u64() && same_entry(path, identity, false)
+}
+
+/// Programs write to their caches all the time, so new content is fine. A mount, a checkout, a
+/// managed installation or an unreadable folder that appeared inside is not.
+fn same_cache(path: str, identity: EntryId) -> bool needs { std.os.Libc, Folder } {
+    if !same_entry(path, identity, false) { return false }
+    if !std.os.linux() { return true }
+    let .Some(d) = reread(path, INSIDE) else { return false }
+    let top = d.nodes[0]
+    !top.incomplete && !top.contains_managed && (top.marks & GIT) == 0 && same_entry(path, identity, false)
+}
+
+/// True when anything in the folder was written, renamed or replaced after `since`, or cannot be
+/// read. Equal sizes and restored dates do not hide a change, as only the kernel sets this time.
+fn changed_since(path: str, since: u32) -> bool needs { std.os.Libc } {
+    if !std.os.linux() { return false }
+    let buf = std.bytes.Bytes.zeroed(CHUNK)
+    let first = std.bytes.Bytes.with_capacity(path.len())
+    first.push_str(path)
+    let left: Vec<std.bytes.Bytes> = [move first]
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(path, mut st) != 0 || std.sys.stat_ctime(st).sec > since.to_i64() { return true }
+    while !left.is_empty() {
+        let folder = try { left.pop()? } catch { NotFound {} => return true }
+        try {
+            let dir = std.os.DirFd.open_path_bytes(folder.view_of(), false)?
+            defer std.os.DirFd.close_quiet(move dir)
+            let cur = std.os.DirCursor.new()
+            loop {
+                let .Some(raw) = cur.next(dir, mut buf, CHUNK)? else { break }
+                dir.fstatat_in(buf, raw.name_off, raw.name_len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+                if std.sys.stat_ctime(st).sec > since.to_i64() { return true }
+                if (std.sys.stat_mode(st) & 0xF000) == 0x4000 { left.push(child_path(folder.view_of(), buf.view_range(raw.name_off, raw.name_off + raw.name_len))) }
+                continue()
+            }
+        } catch { std.os.Errno { .. } => return true }
+    }
+    false
+}
+
+/// Reads one folder again on the worker, without following any mount.
+priv fn reread(path: str, role: u8) -> Option<Disk> needs { std.os.Libc, Folder } {
     let scan = Scan.new()
     defer (move scan).close()
     let d = Disk.new(path, 0)
-    // The caller already checked the path relative to the home folder.
-    d.nodes[0].role = PROJECT
+    d.nodes[0].role = role
     let root = std.bytes.Bytes.with_capacity(path.len())
     root.push_str(path)
     let mine: Vec<Work> = [Work { id: 0, path: move root }]
     let buf = std.bytes.Bytes.zeroed(CHUNK)
     let out = Batch.new()
     while !mine.is_empty() {
-        let job = try { mine.pop()? } catch { NotFound {} => return false }
-        scan.list(job, mut buf, mut mine, mut out)
+        let job = try { mine.pop()? } catch { NotFound {} => return .None }
+        scan.list(job, [], mut buf, mut mine, mut out)
         if out.listed.len() >= 512 { d.merge(std.mem.replace(mut out, Batch.new())) }
     }
     if !out.listed.is_empty() { d.merge(move out) }
     d.finish()
-    !d.nodes[0].protected && !d.nodes[0].incomplete && d.bytes(0) == bytes &&
-        d.files == files.to_u64() && same_entry(path, identity, false)
+    .Some(move d)
 }
