@@ -48,7 +48,7 @@ let
           pkgs.cacert
         ];
         outputHashMode = "recursive";
-        outputHash = "sha256-k+nLsBI7OAgTxuKZfwueVd6as89k5TThXZWIOUp1tPQ=";
+        outputHash = "sha256-WfM0x9dHHVvkC+gbUuMn4AJkEZ+y8x8Qc8IwAs+QmGM=";
       }
       ''
         export HOME=$TMPDIR/home XDG_CACHE_HOME=$TMPDIR/cache
