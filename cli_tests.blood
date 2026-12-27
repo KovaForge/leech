@@ -293,3 +293,15 @@ test "CLI eligibility and diagnostics refuse container storage with dedicated re
     assert json.contains("\"movable_bytes\":0")
     assert json.contains("\"reason\":\"inside_container_storage\"")
 }
+
+test "CLI usable_home rejects unset, empty, root, and relative HOME values" {
+    if std.os.target_os() == 2 {
+        assert usable_home("C:/Users/me")
+        assert !usable_home("") && !usable_home("   ")
+        return
+    }
+    assert usable_home("/home/user")
+    assert !usable_home("")
+    assert !usable_home("/")
+    assert !usable_home("relative/home")
+}

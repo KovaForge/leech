@@ -553,7 +553,17 @@ priv fn run_cli_list(root: str, home: str, json: bool, filters: CliFilters) -> u
     if partial { EXIT_PARTIAL_OR_FAILED } else { EXIT_OK }
 }
 
+/// True when `home` names a concrete home folder that protects desktop directories.
+pub fn usable_home(home: str) -> bool {
+    if std.os.target_os() == 2 { return !home.trim().is_empty() }
+    !home.is_empty() && home != "/" && home.starts_with("/")
+}
+
 priv fn run_cli_clean(root: str, home: str, json: bool, apply: bool, filters: CliFilters, target_mode: bool, targets: Vec<str>, bad_targets: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc, Folder } {
+    if apply && !usable_home(home) {
+        std.sys.Stdio.eprintln("leech: refusing clean --apply because HOME is unset or empty")
+        return EXIT_USAGE
+    }
     if target_mode && targets.is_empty() && bad_targets.is_empty() {
         std.sys.Stdio.eprintln("leech: missing target path")
         return EXIT_USAGE
