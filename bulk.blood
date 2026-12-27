@@ -24,7 +24,8 @@ fn Disk.can_trash(d: Disk, node: u32) -> bool {
     let it = d.items[ix]
     let folder = d.nodes[node.to_u64()]
     node != 0 && it.matched && !it.inspect_only && it.kind.drains() && !folder.contains_managed &&
-        folder.role != MANAGED_DATA && !folder.incomplete && folder.dir && d.bloat(node) > 0
+        folder.role != MANAGED_DATA && !folder.incomplete && folder.dir && d.bloat(node) > 0 &&
+        !(std.os.linux() && container_storage_path(d.path(node)))
 }
 
 fn protected_folder(name: str) -> bool {
@@ -76,7 +77,7 @@ fn App.can_select_item(a: App, node: u32) -> bool {
     let path = d.path(node)
     let data = "/System/Volumes/Data"
     let target = if path.starts_with("$data/") { path[data.len()..path.len()].clone() } else { move path }
-    if !personal_name(target, a.home) { return false }
+    if !personal_name(target, a.home) || (std.os.linux() && container_storage_path(target)) { return false }
     let at = d.parent(node)
     loop {
         let folder = d.nodes[at.to_u64()]

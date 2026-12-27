@@ -140,6 +140,9 @@ enum TrashOutcome { Moved, Refused(str), Failed(str) }
 fn perform_trash(path: str, identity: EntryId, target: TrashTarget, home: str) -> TrashOutcome needs { std.sys.Process, std.sys.Fs, std.os.Libc, Folder } {
     if std.os.target_os() == 2 { return .Refused("Use File Explorer to review this folder.") }
     let name = usual_path(path)
+    if std.os.linux() && is_container_storage(name) {
+        return .Refused(CONTAINER_STORAGE_DETAIL)
+    }
     let valid = match target {
         .Cache => !home_folder(name, home) && same_cache(name, identity)
         .File => personal_path(name, home) && same_entry(name, identity, true)

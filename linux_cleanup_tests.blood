@@ -146,3 +146,91 @@ test "Linux Trash stays visible with a checkout and a nested managed root" {
         assert d.items[0].matched && d.items[1].matched && d.bloat(0) == trash_bytes
     }
 }
+
+test "container storage paths and custom overlay layouts are protected from scanning and cleanup" {
+    for path in [
+        "/home/user/.local/share/containers/storage",
+        "/home/user/.local/share/containers/storage/overlay/abc/diff/root/.nuget/packages",
+        "/var/lib/containers",
+        "/var/lib/containers/storage/overlay/abc/diff",
+        "/var/lib/docker",
+        "/var/lib/docker/overlay2/abc/diff",
+        "/home/user/.local/share/docker",
+        "/home/user/.local/share/docker/overlay2/abc",
+        "/var/lib/containerd",
+        "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs",
+    ] {
+        assert container_storage_path(path)
+        assert linux_cleanup_start(path, []) == CLEANUP_PROTECTED
+    }
+    for path in [
+        "/home/user/.local/share/containers/storage-old",
+        "/var/lib/containers-backup",
+        "/var/lib/docker-old",
+        "/var/lib/containerd-old",
+        "/work/containers/storage",
+        "/work/docker/node_modules",
+    ] {
+        assert !container_storage_path(path)
+        assert linux_cleanup_start(path, []) == CLEANUP_NORMAL
+    }
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-containers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let podman_pkg = "$root/.local/share/containers/storage/overlay/abc123/diff/root/.nuget/packages"
+        let docker_pkg = "$root/.local/share/docker/overlay2/def456/diff/root/.nuget/packages"
+        let custom_img_pkg = "$root/custom-img/overlay/111/diff/root/.nuget/packages"
+        let custom_lay_pkg = "$root/custom-lay/overlay/222/diff/root/.nuget/packages"
+        let ordinary_overlay_pkg = "$root/not-container/overlay/333/diff/root/.nuget/packages"
+        put("$podman_pkg/pkg")?
+        put("$docker_pkg/pkg")?
+        put("$custom_img_pkg/pkg")?
+        std.sys.Fs.make_dir_all("$root/custom-img/overlay-images")?
+        put("$custom_lay_pkg/pkg")?
+        std.sys.Fs.make_dir_all("$root/custom-lay/overlay-layers")?
+        put("$ordinary_overlay_pkg/pkg")?
+        put("$root/app/node_modules/pkg/data")?
+        std.sys.Fs.write("$root/app/package.json", [123, 125])?
+
+        assert run_tool("ln", ["-s", "$root/.local/share/containers/storage", "$root/podman-link"]) == ""
+        assert run_tool("ln", ["-s", custom_img_pkg.clone(), "$root/custom-target-link"]) == ""
+        assert is_container_storage(podman_pkg)
+        assert is_container_storage(docker_pkg)
+        assert is_container_storage(custom_img_pkg)
+        assert is_container_storage(custom_lay_pkg)
+        assert is_container_storage("$root/podman-link/overlay/abc123/diff/root/.nuget/packages")
+        assert is_container_storage("$root/custom-target-link")
+        assert !is_container_storage(ordinary_overlay_pkg)
+        assert !is_container_storage("$root/app/node_modules")
+
+        let d = cli_scan_project(root, root)
+        let saw_node = false
+        let saw_ordinary_overlay = false
+        for it in d.items {
+            let p = d.path(it.node)
+            assert !p.contains("/.local/share/containers/storage")
+            assert !p.contains("/.local/share/docker")
+            assert !p.contains("/custom-img/overlay")
+            assert !p.contains("/custom-lay/overlay")
+            if p == "$root/app/node_modules" { saw_node = true; assert d.can_trash(it.node) }
+            if p == ordinary_overlay_pkg { saw_ordinary_overlay = true }
+        }
+        assert saw_node && saw_ordinary_overlay
+
+        // Starting a scan directly inside a custom overlay root stays protected.
+        let sub = read_disk("$root/custom-img/overlay/111/diff")
+        assert sub.items.is_empty() && sub.bloat(0) == 0
+
+        // Last-second Trash check refuses container storage directly and via symlink.
+        match perform_trash(podman_pkg, EntryId { device: 1, ino: 1 }, TrashTarget.Cache, root) {
+            .Refused(msg) => assert msg == CONTAINER_STORAGE_DETAIL
+            _ => assert false
+        }
+        match perform_trash("$root/custom-target-link", EntryId { device: 1, ino: 1 }, TrashTarget.Cache, root) {
+            .Refused(msg) => assert msg == CONTAINER_STORAGE_DETAIL
+            _ => assert false
+        }
+    }
+}

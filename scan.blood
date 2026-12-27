@@ -189,6 +189,9 @@ pub fn Scan.run(s: Scan, root: str) needs { std.tasks.Tasks, std.os.Libc, Folder
             actual = move resolved
             cleanup = linux_cleanup_start(actual, s.linux_roots)
             if cleanup == CLEANUP_NORMAL { cleanup = linux_cleanup_start(std.path.normalize(root), s.linux_roots) }
+            if cleanup == CLEANUP_NORMAL && (container_storage_layout(actual) || container_storage_layout(std.path.normalize(root))) {
+                cleanup = CLEANUP_PROTECTED
+            }
         } else {
             // A scan can still show sizes when procfs is unavailable, but no Trash offers.
             cleanup = linux_cleanup_start(std.path.normalize(root), s.linux_roots)
@@ -478,7 +481,12 @@ priv fn Scan.add_entry(s: Scan, job: Work, dir: std.os.DirFd, e: Entry, name: [u
         let path = child_path(job.path.view_of(), name)
         let identity = EntryId { device: e.device, ino: e.ino, seconds: e.modified, nanos: e.nanos }
         let cleanup = if job.cleanup != CLEANUP_NORMAL { CLEANUP_NESTED }
-            else if std.os.linux() { linux_cleanup(path.view_of(), s.linux_roots) } else { CLEANUP_NORMAL }
+            else if std.os.linux() {
+                let c = linux_cleanup(path.view_of(), s.linux_roots)
+                if c == CLEANUP_NORMAL && same(name, "overlay") && has_overlay_sibling_dirs(dir) {
+                    CLEANUP_PROTECTED
+                } else { c }
+            } else { CLEANUP_NORMAL }
         mine.push(Work { id, path, identity, cleanup, boundary: e.subvolume })
         return
     }
@@ -499,6 +507,18 @@ priv fn Scan.add_entry(s: Scan, job: Work, dir: std.os.DirFd, e: Entry, name: [u
 }
 
 /// Subvolumes number their inodes separately, so a scan can meet the same inode twice.
+priv fn has_overlay_sibling_dirs(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+    dir_has_child_dir(dir, "overlay-images") || dir_has_child_dir(dir, "overlay-layers")
+}
+
+priv fn dir_has_child_dir(dir: std.os.DirFd, name: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        let child = dir.open_dir_at_nofollow_bytes(name)?
+        std.os.DirFd.close_quiet(move child)
+        true
+    } catch { std.os.Errno { code } => code == std.os.EACCES || code == std.os.EPERM }
+}
+
 priv fn linux_link(device: u64, ino: u64) -> u64 { ino ^ device.wrapping_mul(0x9E37_79B9_7F4A_7C15) }
 
 fn Batch.add_kid(mut b: Batch, id: u32, name: [u8], dir: bool, bytes: u64, newest: u32) {
