@@ -294,7 +294,7 @@ test "CLI eligibility and diagnostics refuse container storage with dedicated re
     assert json.contains("\"reason\":\"inside_container_storage\"")
 }
 
-test "CLI usable_home rejects unset, empty, root, and relative HOME values" {
+test "CLI usable_home rejects unset, empty, root, normalized-root, and relative HOME values" {
     if std.os.target_os() == 2 {
         assert usable_home("C:/Users/me")
         assert !usable_home("") && !usable_home("   ")
@@ -303,5 +303,24 @@ test "CLI usable_home rejects unset, empty, root, and relative HOME values" {
     assert usable_home("/home/user")
     assert !usable_home("")
     assert !usable_home("/")
+    assert !usable_home("//")
+    assert !usable_home("/.")
     assert !usable_home("relative/home")
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("leech-home-check")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let file = "$root/not-a-dir"
+        std.sys.Fs.write(file, [120])?
+        let link_to_root = "$root/root-link"
+        assert run_tool("ln", ["-s", "/", link_to_root.clone()]) == ""
+        let missing = "$root/nonexistent"
+        for bad in ["", "/", "//", "/.", missing, file, link_to_root] {
+            let resolved = resolve_cli_home(bad)
+            assert !(usable_home(resolved) && is_existing_dir(resolved))
+        }
+        let ok = resolve_cli_home(root)
+        assert usable_home(ok) && is_existing_dir(ok)
+    }
 }

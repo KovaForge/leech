@@ -556,12 +556,23 @@ priv fn run_cli_list(root: str, home: str, json: bool, filters: CliFilters) -> u
 /// True when `home` names a concrete home folder that protects desktop directories.
 pub fn usable_home(home: str) -> bool {
     if std.os.target_os() == 2 { return !home.trim().is_empty() }
-    !home.is_empty() && home != "/" && home.starts_with("/")
+    if home.is_empty() || !home.starts_with("/") { return false }
+    let norm = std.path.normalize(home)
+    !norm.is_empty() && norm != "/" && norm.starts_with("/")
+}
+
+priv fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn run_cli_clean(root: str, home: str, json: bool, apply: bool, filters: CliFilters, target_mode: bool, targets: Vec<str>, bad_targets: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc, Folder } {
     if apply && !usable_home(home) {
-        std.sys.Stdio.eprintln("leech: refusing clean --apply because HOME is unset or empty")
+        std.sys.Stdio.eprintln("leech: refusing clean --apply because HOME is not a usable home folder")
+        return EXIT_USAGE
+    }
+    let real_home = resolve_cli_home(home)
+    if apply && (!usable_home(real_home) || !is_existing_dir(real_home)) {
+        std.sys.Stdio.eprintln("leech: refusing clean --apply because HOME is not a usable home folder")
         return EXIT_USAGE
     }
     if target_mode && targets.is_empty() && bad_targets.is_empty() {
@@ -579,7 +590,6 @@ priv fn run_cli_clean(root: str, home: str, json: bool, apply: bool, filters: Cl
             return EXIT_PARTIAL_OR_FAILED
         }
     }
-    let real_home = resolve_cli_home(home)
     let now = seconds_now()
     let (d, scan_ms) = cli_scan(scan_root, real_home, now)
     let partial = d.nodes[0].incomplete || d.denied > 0 || d.skipped > 0
